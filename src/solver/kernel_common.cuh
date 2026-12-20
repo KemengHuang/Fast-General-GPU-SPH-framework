@@ -9,11 +9,6 @@
 #ifndef _SOLVER_KERNEL_COMMON_CUH_
 #define _SOLVER_KERNEL_COMMON_CUH_
 
-
-#define LOG_NUM_BANKS_MINE	 5
-#define CONFLICT_FREE_OFFSET_MINE(index) ((index) >> LOG_NUM_BANKS)
-
-
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include "core/cuda_math.cuh"
@@ -39,9 +34,6 @@ inline float3 cal_rePos(const float4 &pos4, const float4 &pos3) {
 }
 
 __device__ __host__
-inline unsigned int ceil_uint(unsigned int a, unsigned int b) { return (a + b - 1) / b; }
-
-__device__ __host__
 inline float powf_2(float base) { return base * base; }
 
 __device__ __host__
@@ -64,6 +56,15 @@ inline ushort3 calCI(const ushort3& in){
     outd.y = in.y >> 2;
     outd.z = in.z >> 2;
     return outd;
+}
+
+// Negative offsets wrap to an invalid ushort coordinate at the domain edge.
+// Validate Y/Z before reading a row. X is checked separately for each cell.
+__device__ __forceinline__ ushort3 leftCellInRow(ushort3 cell, int row)
+{
+    return make_ushort3(static_cast<unsigned short>(cell.x - 1),
+                        static_cast<unsigned short>(cell.y + row % 3 - 1),
+                        static_cast<unsigned short>(cell.z + row / 3 - 1));
 }
 
 __device__ __forceinline__ ParticleIdxRange findTraNeighborParticleRange(
@@ -144,7 +145,7 @@ __device__ __forceinline__ ParticleIdxRange findTraNeighborParticleRangeSpherica
     const int middle_cell_id = static_cast<int>(coarse_cell.x)
         + static_cast<int>(grid_size.x)
         * (ny + static_cast<int>(grid_size.y) * nz);
-    const int micro_begin = (middle_cell_id << 6) + ((gx_min - 4) << 4);
+    const int micro_begin = (middle_cell_id << 6) + (gx_min - 4) * 16;
     const int micro_end = micro_begin + ((gx_max - gx_min + 1) << 4);
     return ParticleIdxRange(
         __ldg(&micro_cell_offsets[micro_begin]),
@@ -152,16 +153,8 @@ __device__ __forceinline__ ParticleIdxRange findTraNeighborParticleRangeSpherica
 }
 #endif
 
-
-
 const int kNumSharedData = 32;
 const int kNumNeighborCells = 64;
-
-
-const int rate = 2;
-
-
-// Texture reads removed: use buff_list.position_d / buff_list.evaluated_velocity directly
 
 struct GrediData
 {
@@ -242,9 +235,8 @@ public:
         unsigned int idx = threadIdx.x;
 
         if (idx < 9) {
-            ushort3 neighbor_pos = cell_pos + make_ushort3(-1, idx % 3 - 1, idx / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
+            ushort3 neighbor_pos = leftCellInRow(cell_pos, idx);
+            if (neighbor_pos.y >= grid_size.y || neighbor_pos.z >= grid_size.z) {
                 cell_offset_[idx] = 0;
                 cell_nump_[idx] = 0;
             }
@@ -320,245 +312,126 @@ private:
     int offset_in_cell_[kNumSharedData];
     int current_cell_index_[kNumSharedData];
 };
-class SimDenSharedData128
+
+// Reference path: one block processes either one paired range or two
+// independent ranges. Both physics passes traverse exactly the same rows.
+template<bool WithVelocity>
+class SharedSmsNeighbors
 {
+    struct Row
+    {
+        int begin;
+        int end;
+        int width; // Zero for a particle range, otherwise micro-cells per X slice.
+    };
+
+    Row rows_[kSmsTasksPerBlock * 9];
+    float4 positions_[kSmsBlockThreads];
+    float4 velocities_[WithVelocity ? kSmsBlockThreads : 1];
+
 public:
-    __device__ SimDenSharedData128(){}
+    struct Cursor
+    {
+        int row = 0;
+        int slice = 0;
+        int particle = 0;
+        int end = 0;
+    };
 
-	__device__ void initialize(const int& minz, const int& maxz, const int& min, const int& max, int *celloffM, const int& isSame, int *cell_offset, int *cell_nump, ushort3 &cell_pos, const ushort3 &grid_size) {
-        unsigned int idx = threadIdx.x;
-        int bi = (idx>>5);
-        int bj = idx % 32+(isSame)*(bi<<5);
-        if (bj < 9) {
-            int kk = bi * 9 + bj;
-            ushort3 neighbor_pos = cell_pos + make_ushort3(-1, bj % 3 - 1, bj / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
-                cell_offset_[kk] = 0;
-                cell_nump_[kk] = 0;
-            }
-			else {
-				int nid_left, nid_mid, nid_right;
-				nid_left = CellPos2CellIdx(neighbor_pos, grid_size);
-				++neighbor_pos.x;
-				nid_mid = CellPos2CellIdx(neighbor_pos, grid_size);
-				++neighbor_pos.x;
-				nid_right = CellPos2CellIdx(neighbor_pos, grid_size);
-				cell_offset_[kk] =
-					kInvalidCellIdx == nid_left ? cell_offset[nid_mid] : celloffM[(nid_left << 6) + (min << 4)];
-				int nc = 1;
-				int my_cell_nump = cell_nump[nid_mid];
-				if (kInvalidCellIdx != nid_left) {
-					my_cell_nump += cell_offset[nid_mid] - celloffM[(nid_left << 6) + (min << 4)];
-					nc++;
-				}//cell_nump[nid_left];
-				if (max == 3){
-					if (kInvalidCellIdx != nid_right) {
-						my_cell_nump += cell_nump[nid_right];
-						nc++;
-					}
-				}
-				else{
-					if (kInvalidCellIdx != nid_right) {
-						my_cell_nump += celloffM[(nid_right << 6) + ((max + 1) << 4)] - celloffM[(nid_right << 6)];//cell_nump[nid_right];
-						nc++;
-					}
-				}
-				int leftl = (kInvalidCellIdx == nid_left ? 0 : 4 - min);
-				int rightl = (kInvalidCellIdx == nid_right ? 0 : 1 + max);
-				int leng = 4 + leftl + rightl;
+    __device__ void initialize(unsigned int bounds, bool paired,
+                               const int *offsets, ushort3 cell, ushort3 grid)
+    {
+        const int tid = threadIdx.x;
+        const int lane = paired ? tid : (tid & 31);
+        if (lane < 9)
+        {
+            const int y = cell.y + lane % 3 - 1;
+            const int z = cell.z + lane / 3 - 1;
+            Row row{};
+            if (y >= 0 && y < grid.y && z >= 0 && z < grid.z)
+            {
+                const int min_x = bounds & 3;
+                const int max_x = (bounds >> 2) & 3;
+                const int min_z = (bounds >> 8) & 3;
+                const int max_z = (bounds >> 10) & 3;
+                const int x0 = max(0, (cell.x - 1) * 4 + min_x);
+                const int x1 = min(grid.x * 4, (cell.x + 1) * 4 + max_x + 1);
+                const int base = (y + z * grid.y) * grid.x * 64;
+                const int first = base + x0 * 16;
+                const int last = base + x1 * 16;
+                row.begin = offsets[first];
+                row.end = offsets[last];
 
-				if (my_cell_nump > leng * 22){
-					if (((minz > 0) && ((kk % 9) < 3))){
-						int begin_ = kInvalidCellIdx == nid_left ? (nid_mid << 6) : (nid_left << 6) + (min << 4);
-						cell_begin[kk] = begin_;
-						if (my_cell_nump>0){
-							int lay = 0;
-							while ((celloffM[begin_ + ((lay + 1) << 4)] - celloffM[begin_ + (minz << 2) + (lay << 4)]) == 0){
-								lay++;
-								if (lay >= leng){
-									my_cell_nump = 0;
-								}
-							}
-						}
-					}
-					else if (((maxz < 3) && ((kk % 9) > 5))){
-						int begin_ = kInvalidCellIdx == nid_left ? (nid_mid << 6) : (nid_left << 6) + (min << 4);
-						cell_begin[kk] = begin_;
-						if (my_cell_nump > 0){
-							int lay = 0;
-							while ((celloffM[begin_ + (lay << 4) + ((maxz + 1) << 2)] - celloffM[begin_ + (lay << 4)]) == 0){
-								lay++;
-								if (lay >= leng){
-									my_cell_nump = 0;
-								}
-							}
-						}
-					}
-					else{
-						cell_begin[kk] = -1;
-					}
-				}
-				else{
-					cell_begin[kk] = -1;
-				}
-				cell_nump_[kk] = my_cell_nump;
-			}
-        }
-		if (bj == 31){
-			ushort3 neighbor_pos = cell_pos + make_ushort3(-1, 0, 0);
-			int nid_left, nid_mid, nid_right;
-			nid_left = CellPos2CellIdx(neighbor_pos, grid_size);
-			++neighbor_pos.x;
-			nid_mid = CellPos2CellIdx(neighbor_pos, grid_size);
-			++neighbor_pos.x;
-			nid_right = CellPos2CellIdx(neighbor_pos, grid_size);
-			int leftl = (kInvalidCellIdx == nid_left ? 0 : 4 - min);
-			int rightl = (kInvalidCellIdx == nid_right ? 0 : 1+max);
-			length[bi] = 4 + leftl + rightl;
-			iminz[bi] = minz;
-			imaxz[bi] = maxz;
-		}
-		depth[idx] = 0;
-		int noCombie = (1 - isSame);
-		current_cell_index_[idx] = 9 + bi * 9 * noCombie;
-        offset_in_cell_[idx] = 0;
-		__syncthreads();
-		for (int i = bi * 9 * noCombie; i < bi * 9 * noCombie + 9; i += 1) {
-            if (0 != cell_nump_[i]) {
-                current_cell_index_[idx] = i;
-                break;
+                // Retain the original dense-row threshold and Z clipping.
+                const int z0 = lane < 3 ? min_z : 0;
+                const int z1 = lane >= 6 ? max_z + 1 : 4;
+                if (row.end - row.begin > (x1 - x0) * 22 && z1 - z0 < 4)
+                    row = {first + z0 * 4, last, (z1 - z0) * 4};
             }
+            rows_[(tid >> 5) * 9 + lane] = row;
         }
+        __syncthreads();
     }
 
-	__device__ int read32Data(int *celloffM, const int& isSame, const ParticleBufferList& buff_list) {
-		unsigned int idx = threadIdx.x;
-		int bi = (idx >> 5);
-		int bj = idx % 32 + (isSame)*(bi << 5);
-		int noCombine = (1 - isSame);
-		int readDataSize = kNumSharedData*(1 + isSame);
-		int curr_cell_index = current_cell_index_[idx];
-		if (9 + bi * 9 * noCombine <= curr_cell_index) return 0;
-		int cell_begin_ = cell_begin[curr_cell_index];
-		if (cell_begin_ == -1){
-			int offset_in_cell = offset_in_cell_[idx];
-			int remain_nump = cell_nump_[curr_cell_index] - offset_in_cell;
-			int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
-			if (num_read > bj) {
-				int read_idx = cell_offset_[curr_cell_index] + offset_in_cell + bj;
-				position_[idx] = __ldg(&buff_list.position_d[read_idx]);
-			}
-			if (remain_nump > readDataSize) offset_in_cell_[idx] += readDataSize;
-			else {
-				int next_cell_idx = curr_cell_index + 1;
-				while (next_cell_idx < 9 + bi * 9 * noCombine) {
-					if (0 != cell_nump_[next_cell_idx]) break;
-					++next_cell_idx;
-				}
-				current_cell_index_[idx] = next_cell_idx;
-				offset_in_cell_[idx] = 0;
-			}
-			return num_read;
-		}
-		else{
-			int min = iminz[bi*(1 - isSame)];
-			int max = imaxz[bi*(1 - isSame)];
-			int lgth = length[bi*(1 - isSame)];
-			if (((min > 0) && ((curr_cell_index % 9) < 3))){
-				int lay = depth[idx];
-				while ((celloffM[cell_begin_ + ((lay + 1) << 4)] - celloffM[cell_begin_ + (min << 2) + (lay << 4)]) == 0){
-					lay++;
-				}
-				depth[idx] = lay;
-				int celloff = celloffM[cell_begin_ + (min << 2) + (lay << 4)];
-				int offset_in_cell = offset_in_cell_[idx];
-				int remain_nump = celloffM[cell_begin_ + ((lay + 1) << 4)] - celloff - offset_in_cell;
-				int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
-				if (num_read > bj) {
-					int read_idx = celloff + offset_in_cell + bj;
-					position_[idx] = __ldg(&buff_list.position_d[read_idx]);
-				}
-				if (remain_nump > readDataSize) offset_in_cell_[idx] += readDataSize;
-				else {
-					depth[idx]++;
-					if (depth[idx] < lgth){
-						while ((celloffM[cell_begin_ + ((depth[idx] + 1) << 4)] - celloffM[cell_begin_ + (min << 2) + (depth[idx] << 4)]) == 0){
-							depth[idx]++;
-							if (depth[idx] >= lgth) break;
-						}
-					}
-					if (depth[idx] >= lgth){
-						int next_cell_idx = curr_cell_index + 1;
-						while (next_cell_idx < 9 + bi * 9 * noCombine) {
-							if (0 != cell_nump_[next_cell_idx]) break;
-							++next_cell_idx;
-						}
-						current_cell_index_[idx] = next_cell_idx;
-						depth[idx] = 0;
-					}
-					offset_in_cell_[idx] = 0;
-				}
-				return num_read;
-			}
-			else if (((max < 3) && ((curr_cell_index % 9) > 5))){
-				int lay = depth[idx];
-				while ((celloffM[cell_begin_ + (lay << 4) + ((max + 1) << 2)] - celloffM[cell_begin_ + (lay << 4)]) == 0){
-					lay++;
-				}
-				depth[idx] = lay;
+    __device__ int readBatch(const int *offsets, bool paired,
+                             const ParticleBufferList &buffers, Cursor &cursor)
+    {
+        const int tid = threadIdx.x;
+        const int first_row = paired ? 0 : (tid >> 5) * 9;
+        while (cursor.particle == cursor.end)
+        {
+            if (cursor.row == 9) return 0;
+            const Row row = rows_[first_row + cursor.row];
+            if (row.width == 0)
+            {
+                cursor.particle = row.begin;
+                cursor.end = row.end;
+                ++cursor.row;
+            }
+            else
+            {
+                // Check the slice limit before fetching offsets. Every clipped
+                // slice may be empty, including the last row in the domain.
+                const int first = row.begin + cursor.slice;
+                if (first >= row.end)
+                {
+                    ++cursor.row;
+                    cursor.slice = 0;
+                    continue;
+                }
+                cursor.particle = offsets[first];
+                cursor.end = offsets[first + row.width];
+                cursor.slice += 16;
+            }
+        }
 
-
-				int celloff = celloffM[cell_begin_ + (lay << 4)];
-
-				int offset_in_cell = offset_in_cell_[idx];
-				int remain_nump = celloffM[cell_begin_ + (lay << 4) + ((max + 1) << 2)] - celloff - offset_in_cell;
-
-				int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
-				if (num_read > bj) {
-					int read_idx = celloff + offset_in_cell + bj;
-					position_[idx] = __ldg(&buff_list.position_d[read_idx]);
-				}
-				if (remain_nump > readDataSize) offset_in_cell_[idx] += readDataSize;
-				else {
-					depth[idx]++;
-					if (depth[idx] < lgth){
-						while ((celloffM[cell_begin_ + (depth[idx] << 4) + ((max + 1) << 2)] - celloffM[cell_begin_ + (depth[idx] << 4)]) == 0){
-							depth[idx]++;
-							if (depth[idx] >= lgth) break;
-						}
-					}
-					if (depth[idx] >= lgth){
-						int next_cell_idx = curr_cell_index + 1;
-						while (next_cell_idx < 9 + bi * 9 * noCombine) {
-							if (0 != cell_nump_[next_cell_idx]) break;
-							++next_cell_idx;
-						}
-						current_cell_index_[idx] = next_cell_idx;
-						depth[idx] = 0;
-					}
-					offset_in_cell_[idx] = 0;
-				}
-				return num_read;
-			}
-			return 0;
-		}
-	}
-    __device__  float4 & getPos(uint idx) {
-		return position_[idx];
+        const int count = min(cursor.end - cursor.particle,
+                              paired ? kSmsBlockThreads : kSmsTaskParticles);
+        const int lane = paired ? tid : (tid & 31);
+        // Independent warps can exhaust their rows at different times.
+        if (paired) __syncthreads();
+        else __syncwarp(kFullWarpMask);
+        if (lane < count)
+        {
+            const int source = cursor.particle + lane;
+            positions_[tid] = __ldg(&buffers.position_d[source]);
+            if constexpr (WithVelocity)
+                velocities_[tid] = __ldg(&buffers.evaluated_velocity[source]);
+        }
+        cursor.particle += count;
+        if (paired) __syncthreads();
+        else __syncwarp(kFullWarpMask);
+        return count;
     }
-private:
-    float4 position_[kNumSharedData * rate];
-    int cell_offset_[9 * rate];
-    int cell_nump_[9 * rate];
-	int cell_begin[9 * rate];
-	uint offset_in_cell_[kNumSharedData * rate];
-    char current_cell_index_[kNumSharedData * rate];
-	char depth[kNumSharedData * rate];
-	char length[rate];
-	char iminz[rate];
-	char imaxz[rate];
+
+    __device__ float4 &getPos(unsigned int idx) { return positions_[idx]; }
+    __device__ float4 &getPosition(unsigned int idx) { return positions_[idx]; }
+    __device__ float4 &getEV(unsigned int idx) { return velocities_[idx]; }
 };
+
+using SimDenSharedData128 = SharedSmsNeighbors<false>;
+using SimForSharedData128 = SharedSmsNeighbors<true>;
+
 struct SmsSharedIteratorState
 {
     int iterator_cell;
@@ -592,274 +465,11 @@ __device__ __forceinline__ void computeWarpPositionBounds(
     bmax.z = __shfl_sync(kFullWarpMask, max_z, 0);
 }
 
-// Pure register-resident neighbor stream for the optimized SMS path.
-// Lanes 0..8 of each warp hold the 9 spherically-clipped neighbor-row
-// descriptors in registers; uniform cursor state packs contiguous micro-cell
-// ranges into full 32- or 64-particle batches with zero shared-memory state
-// and zero runtime integer divisions.
-struct SmsRegisterNeighborStream
-{
-    int row_begin_or_micro;
-    int row_cand_count;
-    unsigned int row_packed;
-
-    int cur_seg_ptr;
-    int cur_seg_end;
-    int cur_micro_base;
-    // Bit-packed uniform cursor state:
-    //   bits  0..14 : active cur_packed (x_count[0..3], mz_min[4..5], mz_max[6..7],
-    //                 my_min[8..9], y_count[10..12], mode[13..14])
-    //   bits 16..19 : cur_row (0..9)
-    //   bits 20..23 : cur_x   (0..12)
-    //   bits 24..25 : cur_z   (0..3)
-    unsigned int cur_state;
-
-    __device__ __forceinline__ void initialize(
-        const float3& bmin, const float3& bmax,
-        const int *__restrict__ micro_cell_offsets,
-        const ushort3& cell_pos, const ushort3& grid_size,
-        float cell_size, float inv_cell_size, float kernel_2)
-    {
-        const int warp_lane = threadIdx.x & (kSmsTaskParticles - 1);
-        row_begin_or_micro = 0;
-        row_cand_count = 0;
-        row_packed = 0u;
-        cur_seg_ptr = 0;
-        cur_seg_end = 0;
-        cur_micro_base = 0;
-        cur_state = 0u;
-
-        if (warp_lane < 9)
-        {
-            const int z_offset =
-                (warp_lane >= 6) ? 1 : ((warp_lane >= 3) ? 0 : -1);
-            const int y_offset = warp_lane - (z_offset + 1) * 3 - 1;
-            const int ny = static_cast<int>(cell_pos.y) + y_offset;
-            const int nz = static_cast<int>(cell_pos.z) + z_offset;
-
-            if (ny >= 0 && ny < static_cast<int>(grid_size.y) &&
-                nz >= 0 && nz < static_cast<int>(grid_size.z))
-            {
-                const float oy = static_cast<float>(ny) * cell_size;
-                const float oz = static_cast<float>(nz) * cell_size;
-                const float dy_row = fmaxf(
-                    0.0f, fmaxf(oy - bmax.y, bmin.y - (oy + cell_size)));
-                const float dz_row = fmaxf(
-                    0.0f, fmaxf(oz - bmax.z, bmin.z - (oz + cell_size)));
-                const float eps_r2 = kernel_2 * 1.0001f + 1e-12f;
-                const float rem_yz =
-                    eps_r2 - (dy_row * dy_row + dz_row * dz_row);
-
-                if (rem_yz > 0.0f)
-                {
-                    const float eps_d = cell_size * 1e-4f;
-                    const float max_dx = sqrtf(rem_yz) + eps_d;
-                    const float max_dz =
-                        sqrtf(fmaxf(0.0f, eps_r2 - dy_row * dy_row)) + eps_d;
-                    const float max_dy =
-                        sqrtf(fmaxf(0.0f, eps_r2 - dz_row * dz_row)) + eps_d;
-                    const float inv_ms = 4.0f * inv_cell_size;
-                    const float ox = static_cast<float>(cell_pos.x) * cell_size;
-                    const float x0 = ox - cell_size;
-
-                    const int gx_dom_min = (cell_pos.x > 0) ? 0 : 4;
-                    const int gx_dom_max =
-                        (cell_pos.x + 1 < grid_size.x) ? 11 : 7;
-                    const int gx_min = max(gx_dom_min,
-                        static_cast<int>(floorf((bmin.x - max_dx - x0) * inv_ms)));
-                    const int gx_max = min(gx_dom_max,
-                        static_cast<int>(floorf((bmax.x + max_dx - x0) * inv_ms)));
-                    const int mz_min = max(0,
-                        static_cast<int>(floorf((bmin.z - max_dz - oz) * inv_ms)));
-                    const int mz_max = min(3,
-                        static_cast<int>(floorf((bmax.z + max_dz - oz) * inv_ms)));
-                    const int my_min = max(0,
-                        static_cast<int>(floorf((bmin.y - max_dy - oy) * inv_ms)));
-                    const int my_max = min(3,
-                        static_cast<int>(floorf((bmax.y + max_dy - oy) * inv_ms)));
-
-                    if (gx_min <= gx_max && mz_min <= mz_max &&
-                        my_min <= my_max)
-                    {
-                        const int middle_cell_id =
-                            static_cast<int>(cell_pos.x)
-                            + static_cast<int>(grid_size.x)
-                            * (ny + static_cast<int>(grid_size.y) * nz);
-                        const int micro_begin =
-                            (middle_cell_id << 6) + ((gx_min - 4) << 4);
-                        const int x_count = gx_max - gx_min + 1;
-                        const int p_begin =
-                            __ldg(&micro_cell_offsets[micro_begin]);
-                        const int cand =
-                            __ldg(&micro_cell_offsets[
-                                micro_begin + (x_count << 4)]) - p_begin;
-
-                        if (cand > 0)
-                        {
-                            const int z_count = mz_max - mz_min + 1;
-                            int eff_my_min = my_min;
-                            int eff_y_count = my_max - my_min + 1;
-                            if (eff_y_count == 3 || cand < x_count * 12)
-                            {
-                                eff_my_min = 0;
-                                eff_y_count = 4;
-                            }
-                            unsigned int mode = 0u;
-                            if (eff_y_count < 4)
-                                mode = 2u;
-                            else if (z_count < 4 && cand > 16)
-                                mode = 1u;
-
-                            row_cand_count = cand;
-                            row_begin_or_micro =
-                                (mode == 0u) ? p_begin : micro_begin;
-                            row_packed = static_cast<unsigned int>(x_count)
-                                | (static_cast<unsigned int>(mz_min) << 4)
-                                | (static_cast<unsigned int>(mz_max) << 6)
-                                | (static_cast<unsigned int>(eff_my_min) << 8)
-                                | (static_cast<unsigned int>(eff_y_count) << 10)
-                                | (mode << 13);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    __device__ __forceinline__ bool advanceSegment(
-        const int *__restrict__ micro_cell_offsets)
-    {
-        while (true)
-        {
-            const unsigned int x_count = cur_state & 0xfu;
-            unsigned int cur_x = (cur_state >> 20) & 0xfu;
-            if (cur_x < x_count)
-            {
-                const unsigned int mode = (cur_state >> 13) & 0x3u;
-                const unsigned int mz_min = (cur_state >> 4) & 0x3u;
-                const unsigned int mz_max = (cur_state >> 6) & 0x3u;
-                unsigned int cur_z = (cur_state >> 24) & 0x3u;
-                int seg_begin_m;
-                int seg_end_m;
-                if (mode == 1u)
-                {
-                    seg_begin_m = cur_micro_base
-                        + static_cast<int>((cur_x << 4) + (mz_min << 2));
-                    seg_end_m = seg_begin_m
-                        + static_cast<int>((mz_max - mz_min + 1u) << 2);
-                    ++cur_x;
-                }
-                else
-                {
-                    const unsigned int my_min = (cur_state >> 8) & 0x3u;
-                    const unsigned int y_count = (cur_state >> 10) & 0x7u;
-                    seg_begin_m = cur_micro_base
-                        + static_cast<int>((cur_x << 4) + (cur_z << 2) + my_min);
-                    seg_end_m = seg_begin_m + static_cast<int>(y_count);
-                    if (cur_z < mz_max)
-                    {
-                        ++cur_z;
-                    }
-                    else
-                    {
-                        cur_z = mz_min;
-                        ++cur_x;
-                    }
-                }
-                cur_state = (cur_state & 0x000fffffu)
-                    | (cur_x << 20) | (cur_z << 24);
-
-                const int p_begin = __ldg(&micro_cell_offsets[seg_begin_m]);
-                const int p_end = __ldg(&micro_cell_offsets[seg_end_m]);
-                if (p_end > p_begin)
-                {
-                    cur_seg_ptr = p_begin;
-                    cur_seg_end = p_end;
-                    return true;
-                }
-                continue;
-            }
-
-            unsigned int cur_row = (cur_state >> 16) & 0xfu;
-            if (cur_row >= 9u)
-                return false;
-
-            const int cand =
-                __shfl_sync(kFullWarpMask, row_cand_count, cur_row);
-            const int base =
-                __shfl_sync(kFullWarpMask, row_begin_or_micro, cur_row);
-            const unsigned int packed =
-                __shfl_sync(kFullWarpMask, row_packed, cur_row);
-            ++cur_row;
-
-            if (cand <= 0)
-            {
-                cur_state = (cur_row << 16);
-                continue;
-            }
-
-            const unsigned int mode = (packed >> 13) & 0x3u;
-            if (mode == 0u)
-            {
-                cur_state = (cur_row << 16);
-                cur_seg_ptr = base;
-                cur_seg_end = base + cand;
-                return true;
-            }
-
-            cur_micro_base = base;
-            const unsigned int mz_min = (packed >> 4) & 0x3u;
-            cur_state = packed | (cur_row << 16) | (mz_min << 24);
-        }
-    }
-
-    template <int kBatchSize>
-    __device__ __forceinline__ int nextBatch(
-        const int *__restrict__ micro_cell_offsets,
-        int consumer_lane, int fallback_idx, int& out_neighbor_idx)
-    {
-        int filled = 0;
-        int my_idx = fallback_idx;
-        while (filled < kBatchSize)
-        {
-            const int avail = cur_seg_end - cur_seg_ptr;
-            if (avail > 0)
-            {
-                const int need = kBatchSize - filled;
-                const int take = (avail < need) ? avail : need;
-                const int local_lane = consumer_lane - filled;
-                if (local_lane >= 0 && local_lane < take)
-                {
-                    my_idx = cur_seg_ptr + local_lane;
-                }
-                cur_seg_ptr += take;
-                filled += take;
-                continue;
-            }
-            if (!advanceSegment(micro_cell_offsets))
-                break;
-        }
-        out_neighbor_idx = my_idx;
-        return filled;
-    }
-};
-
 #if GSPH_USE_REGISTER_SMS
-__device__ __forceinline__ float4 loadSharedFloat4(const float4 *ptr)
-{
-    float4 out;
-    const unsigned int addr =
-        static_cast<unsigned int>(__cvta_generic_to_shared(ptr));
-    asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
-                 : "=f"(out.x), "=f"(out.y), "=f"(out.z), "=f"(out.w)
-                 : "r"(addr));
-    return out;
-}
-
 struct SmsSharedRowDesc
 {
     int begin_or_micro;
-    int packed_or_neg_cand; // 0: empty; < 0: mode 0 (-cand); > 0: mode 1/2 packed
+    int packed_or_neg_cand; // 0: empty; < 0: contiguous (-cand); > 0: strided
 };
 
 // Warp- or CTA-cooperative neighbor stream backed by a 72-byte shared-memory
@@ -868,18 +478,15 @@ struct SmsSharedRowDesc
 // loops and replaces 27 warp shuffles with 9 uniform LDS.64 broadcasts.
 struct SmsWarpSharedNeighborStream
 {
+    // The low 16 bits encode the current row's remaining work. Bits 16..19
+    // index the next row. A row spans at most 12 X slices and 4 Z slices.
+    static constexpr unsigned int kSpanMask = 0x3fu;
+    static constexpr unsigned int kZStep = 1u << 6;
+
     int cur_seg_ptr;
     int cur_seg_end;
     int cur_micro_base;
     unsigned int cur_state;
-
-    __device__ __forceinline__ void resetCursor()
-    {
-        cur_seg_ptr = 0;
-        cur_seg_end = 0;
-        cur_micro_base = 0;
-        cur_state = 0u;
-    }
 
     __device__ __forceinline__ void initialize(
         const float3& bmin, const float3& bmax,
@@ -954,7 +561,7 @@ struct SmsWarpSharedNeighborStream
                             + static_cast<int>(grid_size.x)
                             * (ny + static_cast<int>(grid_size.y) * nz);
                         const int micro_begin =
-                            (middle_cell_id << 6) + ((gx_min - 4) << 4);
+                            (middle_cell_id << 6) + (gx_min - 4) * 16;
                         const int x_count = gx_max - gx_min + 1;
                         const int p_begin =
                             __ldg(&micro_cell_offsets[micro_begin]);
@@ -965,36 +572,30 @@ struct SmsWarpSharedNeighborStream
                         if (cand > 0)
                         {
                             const int z_count = mz_max - mz_min + 1;
-                            int eff_my_min = my_min;
-                            int eff_y_count = my_max - my_min + 1;
-                            if (eff_y_count == 3 || cand < x_count * 12)
-                            {
-                                eff_my_min = 0;
-                                eff_y_count = 4;
-                            }
-                            unsigned int mode = 0u;
-                            if (eff_y_count < 4)
-                                mode = 2u;
-                            else if (z_count < 4 && cand > 16)
-                                mode = 1u;
-
-                            if (mode == 0u)
+                            // Skip tiny cuts: the cost of walking many short ranges
+                            // exceeds the savings from skipping a few candidates.
+                            const int y_count = my_max - my_min + 1;
+                            const bool clip_y = y_count <= 2 &&
+                                cand >= x_count * (y_count == 1 ? 32 : 64);
+                            const bool clip_z = z_count < 4 &&
+                                cand >= x_count * (z_count == 3 ? 32 : 16);
+                            if (!clip_y && !clip_z)
                             {
                                 out_begin_or_micro = p_begin;
                                 out_packed_or_neg_cand = -cand;
                             }
                             else
                             {
-                                const unsigned int packed =
-                                    static_cast<unsigned int>(x_count)
-                                    | (static_cast<unsigned int>(mz_min) << 4)
-                                    | (static_cast<unsigned int>(mz_max) << 6)
-                                    | (static_cast<unsigned int>(eff_my_min) << 8)
-                                    | (static_cast<unsigned int>(eff_y_count) << 10)
-                                    | (mode << 13);
-                                out_begin_or_micro = micro_begin;
-                                out_packed_or_neg_cand =
-                                    static_cast<int>(packed);
+                                // Collapse full-Y spans into one range per X.
+                                // Bits 0..5 count ranges, 6..7 count remaining Z
+                                // steps, 8..9 hold their reset value, 10..13 width.
+                                const int spans = clip_y ? z_count : 1;
+                                const int width = clip_y ? y_count : z_count * 4;
+                                out_begin_or_micro = micro_begin + mz_min * 4
+                                    + (clip_y ? my_min : 0);
+                                out_packed_or_neg_cand = (x_count * spans)
+                                    | ((spans - 1) << 6) | ((spans - 1) << 8)
+                                    | (width << 10);
                             }
                         }
                     }
@@ -1013,46 +614,19 @@ struct SmsWarpSharedNeighborStream
     {
         while (true)
         {
-            const unsigned int x_count = cur_state & 0xfu;
-            unsigned int cur_x = (cur_state >> 20) & 0xfu;
-            if (cur_x < x_count)
+            if ((cur_state & kSpanMask) != 0u)
             {
-                const unsigned int mode = (cur_state >> 13) & 0x3u;
-                const unsigned int mz_min = (cur_state >> 4) & 0x3u;
-                const unsigned int mz_max = (cur_state >> 6) & 0x3u;
-                unsigned int cur_z = (cur_state >> 24) & 0x3u;
-                int seg_begin_m;
-                int seg_end_m;
-                if (mode == 1u)
-                {
-                    seg_begin_m = cur_micro_base
-                        + static_cast<int>((cur_x << 4) + (mz_min << 2));
-                    seg_end_m = seg_begin_m
-                        + static_cast<int>((mz_max - mz_min + 1u) << 2);
-                    ++cur_x;
-                }
-                else
-                {
-                    const unsigned int my_min = (cur_state >> 8) & 0x3u;
-                    const unsigned int y_count = (cur_state >> 10) & 0x7u;
-                    seg_begin_m = cur_micro_base
-                        + static_cast<int>((cur_x << 4) + (cur_z << 2) + my_min);
-                    seg_end_m = seg_begin_m + static_cast<int>(y_count);
-                    if (cur_z < mz_max)
-                    {
-                        ++cur_z;
-                    }
-                    else
-                    {
-                        cur_z = mz_min;
-                        ++cur_x;
-                    }
-                }
-                cur_state = (cur_state & 0x000fffffu)
-                    | (cur_x << 20) | (cur_z << 24);
+                const int width = static_cast<int>((cur_state >> 10) & 0xfu);
+                const int p_begin = __ldg(&micro_cell_offsets[cur_micro_base]);
+                const int p_end = __ldg(&micro_cell_offsets[cur_micro_base + width]);
 
-                const int p_begin = __ldg(&micro_cell_offsets[seg_begin_m]);
-                const int p_end = __ldg(&micro_cell_offsets[seg_end_m]);
+                // Consecutive Z slices advance four micro-cells. The last
+                // slice advances to the matching first slice in the next X.
+                const bool next_z = (cur_state & (3u * kZStep)) != 0u;
+                const unsigned int z_steps = (cur_state >> 8) & 3u;
+                cur_micro_base += next_z ? 4 : 16 - static_cast<int>(z_steps * 4);
+                cur_state = next_z ? cur_state - 1u - kZStep
+                                   : cur_state - 1u + z_steps * kZStep;
                 if (p_end > p_begin)
                 {
                     cur_seg_ptr = p_begin;
@@ -1086,8 +660,7 @@ struct SmsWarpSharedNeighborStream
             const unsigned int packed =
                 static_cast<unsigned int>(row.packed_or_neg_cand);
             cur_micro_base = row.begin_or_micro;
-            const unsigned int mz_min = (packed >> 4) & 0x3u;
-            cur_state = packed | (cur_row << 16) | (mz_min << 24);
+            cur_state = packed | (cur_row << 16);
         }
     }
 
@@ -1097,6 +670,15 @@ struct SmsWarpSharedNeighborStream
         const int *__restrict__ micro_cell_offsets,
         int consumer_lane, int fallback_idx, int& out_neighbor_idx)
     {
+        // Most batches in a dense row are contiguous. Only cross a segment
+        // boundary when the current range cannot supply a full warp.
+        if (cur_seg_end - cur_seg_ptr >= kBatchSize)
+        {
+            out_neighbor_idx = cur_seg_ptr + consumer_lane;
+            cur_seg_ptr += kBatchSize;
+            return kBatchSize;
+        }
+
         int filled = 0;
         int my_idx = fallback_idx;
         while (filled < kBatchSize)
@@ -1120,6 +702,44 @@ struct SmsWarpSharedNeighborStream
         }
         out_neighbor_idx = my_idx;
         return filled;
+    }
+
+    // Keep candidate order stable. Fetch the second float4 only for surviving
+    // force candidates. At most 31 entries can carry over after a flush.
+    template<int BatchSize, bool WithVelocity>
+    __device__ __forceinline__ bool stageBatch(
+        const SmsSharedRowDesc *rows, const int *offsets, int lane,
+        const ParticleBufferList &buffers, const float3 &bmin, const float3 &bmax,
+        float cull_h2, float4 *tile, int &staged)
+    {
+        int index;
+        const int count = nextBatch<kSmsTaskParticles>(rows, offsets, lane, 0, index);
+        if (count == 0) return false;
+
+        float4 pos;
+        bool keep = false;
+        if (lane < count)
+        {
+            pos = __ldg(&buffers.position_d[index]);
+            const float dx = fminf(fmaxf(pos.x, bmin.x), bmax.x) - pos.x;
+            const float dy = fminf(fmaxf(pos.y, bmin.y), bmax.y) - pos.y;
+            const float dz = fminf(fmaxf(pos.z, bmin.z), bmax.z) - pos.z;
+            keep = dx * dx + dy * dy + dz * dz <= cull_h2;
+        }
+        const unsigned int mask = __ballot_sync(kFullWarpMask, keep);
+        if (mask == 0u) return true;
+        if (keep)
+        {
+            unsigned int lower_lanes;
+            asm("mov.u32 %0, %%lanemask_lt;" : "=r"(lower_lanes));
+            const int dst = staged + __popc(mask & lower_lanes);
+            tile[dst] = pos;
+            if constexpr (WithVelocity)
+                tile[BatchSize + kSmsTaskParticles - 1 + dst] =
+                    __ldg(&buffers.evaluated_velocity[index]);
+        }
+        staged += __popc(mask);
+        return true;
     }
 };
 #endif
@@ -1217,8 +837,7 @@ private:
     {
         const int y_offset = neighbor_slot % 3 - 1;
         const int z_offset = neighbor_slot / 3 - 1;
-        ushort3 neighbor_cell =
-            cell_pos + make_ushort3(-1, y_offset, z_offset);
+        ushort3 neighbor_cell = leftCellInRow(cell_pos, neighbor_slot);
         int left_cell_id = CellPos2CellIdx(neighbor_cell, grid_size);
         ++neighbor_cell.x;
         const int middle_cell_id = CellPos2CellIdx(neighbor_cell, grid_size);
@@ -1393,9 +1012,8 @@ public:
         unsigned int idx = threadIdx.x;
 
         if (idx < 9) {
-            ushort3 neighbor_pos = cell_pos + make_ushort3(-1, idx % 3 - 1, idx / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
+            ushort3 neighbor_pos = leftCellInRow(cell_pos, idx);
+            if (neighbor_pos.y >= grid_size.y || neighbor_pos.z >= grid_size.z) {
                 cell_offset_[idx] = 0;
                 cell_nump_[idx] = 0;
             }
@@ -1481,277 +1099,7 @@ private:
     int current_cell_index_[kNumSharedData];
 };
 
-class SimForSharedData128
-{
-public:
-    __device__ SimForSharedData128(){}
-
-	__device__ void initialize(const int& minz, const int& maxz, const int& min, const int& max, int *celloffM, const int& isSame, int *cell_offset, int *cell_nump, const ushort3 &cell_pos, const ushort3 &grid_size) {
-        unsigned int idx = threadIdx.x;
-		int bi = (idx>>5);
-		int bj = idx % 32 + (isSame)*(bi<<5);
-
-        if (bj < 9) {
-
-            int kk = bi * 9 + bj;
-
-			ushort3 neighbor_pos = cell_pos + make_ushort3(-1, bj % 3 - 1, bj / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
-                cell_offset_[kk] = 0;
-                cell_nump_[kk] = 0;
-            }
-            else {
-				int nid_left, nid_mid, nid_right;
-				nid_left = CellPos2CellIdx(neighbor_pos, grid_size);
-				++neighbor_pos.x;
-				nid_mid = CellPos2CellIdx(neighbor_pos, grid_size);
-				++neighbor_pos.x;
-				nid_right = CellPos2CellIdx(neighbor_pos, grid_size);
-				cell_offset_[kk] =
-					kInvalidCellIdx == nid_left ? cell_offset[nid_mid] : celloffM[(nid_left << 6) + (min << 4)];
-				int nc = 1;
-				int my_cell_nump = cell_nump[nid_mid];
-				if (kInvalidCellIdx != nid_left) {
-					my_cell_nump += cell_offset[nid_mid] - celloffM[(nid_left << 6) + (min << 4)];
-					nc++;
-				}//cell_nump[nid_left];
-				if (max == 3){
-					if (kInvalidCellIdx != nid_right) {
-						my_cell_nump += cell_nump[nid_right];
-						nc++;
-					}
-				}
-				else{
-					if (kInvalidCellIdx != nid_right) {
-						my_cell_nump += celloffM[(nid_right << 6) + ((max + 1) << 4)] - celloffM[(nid_right << 6)];//cell_nump[nid_right];
-						nc++;
-					}
-				}
-				int leftl = (kInvalidCellIdx == nid_left ? 0 : 4 - min);
-				int rightl = (kInvalidCellIdx == nid_right ? 0 : 1 + max);
-				int leng = 4 + leftl + rightl;
-
-				if (my_cell_nump > leng * 22){
-					if (((minz > 0) && ((kk % 9) < 3))){
-						int begin_ = kInvalidCellIdx == nid_left ? (nid_mid << 6) : (nid_left << 6) + (min << 4);
-						cell_begin[kk] = begin_;
-						if (my_cell_nump>0){
-							int lay = 0;
-							while ((celloffM[begin_ + ((lay + 1) << 4)] - celloffM[begin_ + (minz << 2) + (lay << 4)]) == 0){
-								lay++;
-								if (lay >= leng){
-									my_cell_nump = 0;
-								}
-							}
-						}
-					}
-					else if (((maxz < 3) && ((kk % 9) > 5))){
-						int begin_ = kInvalidCellIdx == nid_left ? (nid_mid << 6) : (nid_left << 6) + (min << 4);
-						cell_begin[kk] = begin_;
-						if (my_cell_nump > 0){
-							int lay = 0;
-							while ((celloffM[begin_ + (lay << 4) + ((maxz + 1) << 2)] - celloffM[begin_ + (lay << 4)]) == 0){
-								lay++;
-								if (lay >= leng){
-									my_cell_nump = 0;
-								}
-							}
-						}
-					}
-					else{
-						cell_begin[kk] = -1;
-					}
-				}
-				else{
-					cell_begin[kk] = -1;
-				}
-				cell_nump_[kk] = my_cell_nump;
-			}
-        }
-
-		if (bj == 31){
-			ushort3 neighbor_pos = cell_pos + make_ushort3(-1, 0, 0);
-			int nid_left, nid_mid, nid_right;
-			nid_left = CellPos2CellIdx(neighbor_pos, grid_size);
-			++neighbor_pos.x;
-			nid_mid = CellPos2CellIdx(neighbor_pos, grid_size);
-			++neighbor_pos.x;
-			nid_right = CellPos2CellIdx(neighbor_pos, grid_size);
-			int leftl = (kInvalidCellIdx == nid_left ? 0 : 4 - min);
-			int rightl = (kInvalidCellIdx == nid_right ? 0 : 1 + max);
-			length[bi] = 4 + leftl + rightl;
-			iminz[bi] = minz;
-			imaxz[bi] = maxz;
-		}
-		depth[idx] = 0;
-
-		int noCombine = 1 - isSame;
-
-		current_cell_index_[idx] = 9 + bi * 9 * noCombine;
-        offset_in_cell_[idx] = 0;
-		
-		__syncthreads();
-		for (int i = bi * 9 * noCombine; i < bi * 9 * noCombine + 9; i += 1) {
-            if (0 != cell_nump_[i]) {
-                current_cell_index_[idx] = i;
-                break;
-            }
-        }
-    }
-
-	__device__ int read32Data(int *celloffM, const int& isSame, const ParticleBufferList& buff_list) {
-
-		
-        unsigned int idx = threadIdx.x;
-
-		int bi = (idx >> 5);
-		int bj = idx % 32 + (isSame)*(bi << 5);
-
-        int curr_cell_index = current_cell_index_[idx];
-		int noCombine = 1 - isSame;
-		int readDataSize = kNumSharedData*(1 + isSame);
-        // neighbors read complete
-		if (9 + bi * 9 * noCombine <= curr_cell_index) return 0;
-		int cell_begin_ = cell_begin[curr_cell_index];
-		if (cell_begin_ == -1){
-			int offset_in_cell = offset_in_cell_[idx];
-			int remain_nump = cell_nump_[curr_cell_index] - offset_in_cell;
-			int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
-			if (num_read > bj) {
-				int read_idx = cell_offset_[curr_cell_index] + offset_in_cell + bj;
-				position_d[idx] = __ldg(&buff_list.position_d[read_idx]);
-				ev_[idx] = __ldg(&buff_list.evaluated_velocity[read_idx]);
-				//         position_d[idx] = buff_list.position_d[read_idx];
-				//         ev_[idx] = buff_list.evaluated_velocity[read_idx];
-			}
-			if (remain_nump > readDataSize) offset_in_cell_[idx] += readDataSize;
-			else {
-				int next_cell_idx = curr_cell_index + 1;
-				while (next_cell_idx < 9 + bi * 9 * noCombine) {
-					if (0 != cell_nump_[next_cell_idx]) break;
-					++next_cell_idx;
-				}
-				current_cell_index_[idx] = next_cell_idx;
-				offset_in_cell_[idx] = 0;
-			}
-			return num_read;
-		}
-		else{
-			int min = iminz[bi*(1 - isSame)];
-			int max = imaxz[bi*(1 - isSame)];
-			int lgth = length[bi*(1 - isSame)];
-			if (((min > 0) && ((curr_cell_index % 9) < 3))){
-				int lay = depth[idx];
-				while ((celloffM[cell_begin_ + ((lay + 1) << 4)] - celloffM[cell_begin_ + (min << 2) + (lay << 4)]) == 0){
-					lay++;
-				}
-				depth[idx] = lay;
-				int celloff = celloffM[cell_begin_ + (min << 2) + (lay << 4)];
-				int offset_in_cell = offset_in_cell_[idx];
-				int remain_nump = celloffM[cell_begin_ + ((lay + 1) << 4)] - celloff - offset_in_cell;
-				int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
-				if (num_read > bj) {
-					int read_idx = celloff + offset_in_cell + bj;
-					position_d[idx] = __ldg(&buff_list.position_d[read_idx]);
-					ev_[idx] = __ldg(&buff_list.evaluated_velocity[read_idx]);
-					//         position_d[idx] = buff_list.position_d[read_idx];
-					//         ev_[idx] = buff_list.evaluated_velocity[read_idx];
-				}
-				if (remain_nump > readDataSize) offset_in_cell_[idx] += readDataSize;
-				else {
-					depth[idx]++;
-					if (depth[idx] < lgth){
-						while ((celloffM[cell_begin_ + ((depth[idx] + 1) << 4)] - celloffM[cell_begin_ + (min << 2) + (depth[idx] << 4)]) == 0){
-							depth[idx]++;
-							if (depth[idx] >= lgth) break;
-						}
-					}
-					if (depth[idx] >= lgth){
-						int next_cell_idx = curr_cell_index + 1;
-						while (next_cell_idx < 9 + bi * 9 * noCombine) {
-							if (0 != cell_nump_[next_cell_idx]) break;
-							++next_cell_idx;
-						}
-						current_cell_index_[idx] = next_cell_idx;
-						depth[idx] = 0;
-					}
-					offset_in_cell_[idx] = 0;
-				}
-				return num_read;
-			}
-			else if (((max < 3) && ((curr_cell_index % 9) > 5))){
-				int lay = depth[idx];
-				while ((celloffM[cell_begin_ + (lay << 4) + ((max + 1) << 2)] - celloffM[cell_begin_ + (lay << 4)]) == 0){
-					lay++;
-				}
-				depth[idx] = lay;
-
-
-				int celloff = celloffM[cell_begin_ + (lay << 4)];
-
-				int offset_in_cell = offset_in_cell_[idx];
-				int remain_nump = celloffM[cell_begin_ + (lay << 4) + ((max + 1) << 2)] - celloff - offset_in_cell;
-
-				int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
-				if (num_read > bj) {
-					int read_idx = celloff + offset_in_cell + bj;
-					position_d[idx] = __ldg(&buff_list.position_d[read_idx]);
-					ev_[idx] = __ldg(&buff_list.evaluated_velocity[read_idx]);
-					//         position_d[idx] = buff_list.position_d[read_idx];
-					//         ev_[idx] = buff_list.evaluated_velocity[read_idx];
-				}
-				if (remain_nump > readDataSize) offset_in_cell_[idx] += readDataSize;
-				else {
-					depth[idx]++;
-					if (depth[idx] < lgth){
-						while ((celloffM[cell_begin_ + (depth[idx] << 4) + ((max + 1) << 2)] - celloffM[cell_begin_ + (depth[idx] << 4)]) == 0){
-							depth[idx]++;
-							if (depth[idx] >= lgth) break;
-						}
-					}
-					if (depth[idx] >= lgth){
-						int next_cell_idx = curr_cell_index + 1;
-						while (next_cell_idx < 9 + bi * 9 * noCombine) {
-							if (0 != cell_nump_[next_cell_idx]) break;
-							++next_cell_idx;
-						}
-						current_cell_index_[idx] = next_cell_idx;
-						depth[idx] = 0;
-					}
-					offset_in_cell_[idx] = 0;
-				}
-				return num_read;
-			}
-			return 0;
-		}
-    }
-
-	__device__ float4 & getPosition(unsigned int idx) { return position_d[idx]; }
-
-	__device__ float4 & getEV(unsigned int idx) { return ev_[idx]; }
-
-//    __device__ float & getPressure(unsigned int idx) { return pressure_[idx]; }
-
-//    __device__ float & getDensity(unsigned int idx) { return density_[idx]; }
-
-private:
-    float4 position_d[kNumSharedData * rate];
-	float4  ev_[kNumSharedData * rate];
-    int cell_offset_[9 * rate];
-    int cell_nump_[9 * rate];
-	int cell_begin[9 * rate];
-	uint offset_in_cell_[kNumSharedData * rate];
-	char current_cell_index_[kNumSharedData * rate];
-	char depth[kNumSharedData * rate];
-	char length[rate];
-	char iminz[rate];
-	char imaxz[rate];
-};
-
-// Register-only metadata helper for the force SMS path.
-// Neighbor positions and evaluated velocities are loaded into caller-owned
-// registers; exchange is done through a small warp-level shared buffer.
+// Legacy PCI-SPH staging helpers.
 class CfkSharedData128
 {
 public:
@@ -1988,9 +1336,8 @@ public:
         unsigned int idx = threadIdx.x;
 
         if (idx < 9) {
-            ushort3 neighbor_pos = cell_pos + make_ushort3(-1, idx % 3 - 1, idx / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
+            ushort3 neighbor_pos = leftCellInRow(cell_pos, idx);
+            if (neighbor_pos.y >= grid_size.y || neighbor_pos.z >= grid_size.z) {
                 cell_offset_[idx] = 0;
                 cell_nump_[idx] = 0;
             }
@@ -2095,9 +1442,8 @@ public:
         unsigned int idx = threadIdx.x;
 
         if (idx < 9) {
-            ushort3 neighbor_pos = cell_pos + make_ushort3(-1, idx % 3 - 1, idx / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
+            ushort3 neighbor_pos = leftCellInRow(cell_pos, idx);
+            if (neighbor_pos.y >= grid_size.y || neighbor_pos.z >= grid_size.z) {
                 cell_offset_[idx] = 0;
                 cell_nump_[idx] = 0;
             }
@@ -2188,9 +1534,8 @@ public:
         unsigned int idx = threadIdx.x;
 
         if (idx < 9) {
-            ushort3 neighbor_pos = cell_pos + make_ushort3(-1, idx % 3 - 1, idx / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
+            ushort3 neighbor_pos = leftCellInRow(cell_pos, idx);
+            if (neighbor_pos.y >= grid_size.y || neighbor_pos.z >= grid_size.z) {
                 cell_offset_[idx] = 0;
                 cell_nump_[idx] = 0;
             }
@@ -2231,15 +1576,6 @@ public:
 
         int remain_nump = cell_nump_[curr_cell_index] - offset_in_cell;
         int num_read = remain_nump > kNumSharedData ? kNumSharedData : remain_nump;
-
-        if (num_read > idx) {
-            int read_idx = cell_offset_[curr_cell_index] + offset_in_cell + idx;
- //           register float3 *tp = (float3*)(buff_list.position_d+read_idx);
- //           position_[idx] = *tp;
-//            ev[idx] = buff_list.evaluated_velocity[read_idx];
-            //pressure[idx] = buff_list.pressure[read_idx];
-            //density[idx] = buff_list.density[read_idx];//1.0f / buff_list.density[read_idx];
-        }
 
         if (remain_nump > kNumSharedData) offset_in_cell_[idx] += kNumSharedData;
         else {
@@ -2605,12 +1941,6 @@ public:
         int remain_nump = cell_nump_[curr_cell_index] - offset_in_cell;
         int num_read = remain_nump > kNumSharedData ? kNumSharedData : remain_nump;
 
-        if (num_read > idx) {
-            int read_idx = cell_offset_[curr_cell_index] + offset_in_cell + idx;
-//            positions[idx] = buff_list.position[read_idx];
-//            ev[idx] = buff_list.evaluated_velocity[read_idx];
-        }
-
         if (remain_nump > kNumSharedData) offset_in_cell_[idx] += kNumSharedData;
         else {
             int next_cell_idx = curr_cell_index + 1;
@@ -2664,9 +1994,8 @@ public:
         if (bj < 9) {
             int kk = bi * 9 + bj;
 
-            ushort3 neighbor_pos = cell_pos + make_ushort3(-1, bj % 3 - 1, bj / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
+            ushort3 neighbor_pos = leftCellInRow(cell_pos, bj);
+            if (neighbor_pos.y >= grid_size.y || neighbor_pos.z >= grid_size.z) {
                 cell_offset_[kk] = 0;
                 cell_nump_[kk] = 0;
             }
@@ -2772,9 +2101,8 @@ public:
         if (bj < 9) {
             int kk = bi * 9 + bj;
 
-            ushort3 neighbor_pos = cell_pos + make_ushort3(-1, bj % 3 - 1, bj / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
+            ushort3 neighbor_pos = leftCellInRow(cell_pos, bj);
+            if (neighbor_pos.y >= grid_size.y || neighbor_pos.z >= grid_size.z) {
                 cell_offset_[kk] = 0;
                 cell_nump_[kk] = 0;
             }
@@ -2867,9 +2195,8 @@ public:
 
             int kk = bi * 9 + bj;
 
-            ushort3 neighbor_pos = cell_pos + make_ushort3(-1, bj % 3 - 1, bj / 3 % 3 - 1);
-            if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-                neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
+            ushort3 neighbor_pos = leftCellInRow(cell_pos, bj);
+            if (neighbor_pos.y >= grid_size.y || neighbor_pos.z >= grid_size.z) {
                 cell_offset_[kk] = 0;
                 cell_nump_[kk] = 0;
             }
@@ -2903,7 +2230,6 @@ public:
 
         unsigned int idx = threadIdx.x;
 
-        int bj = idx % 32;
         int bi = idx / 32;
 
         int curr_cell_index = current_cell_index_[idx];
@@ -2913,15 +2239,6 @@ public:
 
         int remain_nump = cell_nump_[curr_cell_index] - offset_in_cell;
         int num_read = remain_nump > kNumSharedData ? kNumSharedData : remain_nump;
-
-        if (num_read > bj) {
-            int read_idx = cell_offset_[curr_cell_index] + offset_in_cell + bj;
-//            register float3 *tp = (float3*)(buff_list.position_d+read_idx);
- //           position_[idx] = *tp;
-//            ev[idx] = buff_list.evaluated_velocity[read_idx];
-            //pressure[idx] = buff_list.pressure[read_idx];
-            //density[idx] = buff_list.density[read_idx];//1.0f / buff_list.density[read_idx];
-        }
 
         if (remain_nump > kNumSharedData) offset_in_cell_[idx] += kNumSharedData;
         else {
@@ -3004,7 +2321,6 @@ public:
     __device__ int read32Data(ParticleBufferList &buff_list) {
        
         unsigned int idx = threadIdx.x;
-        int bj = idx % 32;
         int bi = idx / 32;
 
         int curr_cell_index = current_cell_index_[idx];
@@ -3014,12 +2330,6 @@ public:
 
         int remain_nump = cell_nump_[curr_cell_index] - offset_in_cell;
         int num_read = remain_nump > kNumSharedData ? kNumSharedData : remain_nump;
-
-        if (num_read > bj) {
-            int read_idx = cell_offset_[curr_cell_index] + offset_in_cell + bj;
-//            positions[idx] = buff_list.position[read_idx];
-//            ev[idx] = buff_list.evaluated_velocity[read_idx];
-        }
 
         if (remain_nump > kNumSharedData) offset_in_cell_[idx] += kNumSharedData;
         else {

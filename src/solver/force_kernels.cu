@@ -375,7 +375,7 @@ inline void knComputeCellOtherForceSMS9_64(float3 *boundary_force, float3 *vis_k
 
 }
 
-#if GSPH_USE_REGISTER_SMS
+#if GSPH_USE_REGISTER_SMS || GSPH_USE_EXPERIMENTAL_FORCE
 __device__ __forceinline__
 void accumulateForceOneNeighbor(const float4& neighbor_position,
                                 const float4 *__restrict__ neighbor_velocities,
@@ -415,8 +415,8 @@ void accumulateForceOneNeighbor(const float4& neighbor_position,
         * (distance_squared - 0.75f * h2_r2);
 }
 
-constexpr int kForceIndepTileCap = 79;
 constexpr int kForceIndepFlushBatch = 48;
+constexpr int kForceIndepTileCap = kForceIndepFlushBatch + kSmsTaskParticles - 1;
 
 template <int kVelOffset, int kBatchCount>
 __device__ __forceinline__
@@ -674,9 +674,8 @@ void knComputeForceTRA(ParticleBufferList buff_list, int *cell_offset, int *cell
     register int cell_nump_;
 
     for (int i = 0; i < 9; i++){
-        ushort3 neighbor_pos = cell_pos + make_ushort3(-1, i % 3 - 1, i / 3 % 3 - 1);
-        if (neighbor_pos.y < 0 || neighbor_pos.y >= grid_size.y ||
-            neighbor_pos.z < 0 || neighbor_pos.z >= grid_size.z) {
+        ushort3 neighbor_pos = leftCellInRow(cell_pos, i);
+        if (neighbor_pos.y >= grid_size.y || neighbor_pos.z >= grid_size.z) {
             continue;
         }
         else {
@@ -784,7 +783,7 @@ void knComputeOtherForceHybrid128n(ParticleIdxRange range, ParticleBufferList bu
 
 }
 template <bool kSmsOnly>
-__global__ __launch_bounds__(kHybridBlockThreads, 1024 / kHybridBlockThreads)
+__global__ __launch_bounds__(kForceBlockThreads, 1024 / kForceBlockThreads)
 void computeForceHybridKernel(
     int *__restrict__ micro_cell_offsets, ParticleIdxRange tra_range,
     ParticleBufferList buffers, int *__restrict__ compact_indices,
@@ -812,7 +811,7 @@ void computeForceHybridKernel(
         const int tra_particle_count = tra_range.end;
 #endif
         tra_block_count = ceil_int(
-            tra_particle_count - tra_range.begin, kHybridBlockThreads);
+            tra_particle_count - tra_range.begin, kForceBlockThreads);
 
         if (blockIdx.x < tra_block_count)
         {
@@ -907,12 +906,12 @@ void computeForceHybridKernel(
 
         int sms_block_index = blockIdx.x - tra_block_count;
 #if HYBRID_DEVICE_GRID_SIZING
-        if (sms_block_index * kHybridSmsTasksPerBlock >=
+        if (sms_block_index * kForceSmsTasksPerBlock >=
             __ldg(device_sms_task_count))
             return;
 #endif
         const int first_task_index =
-            sms_block_index * kHybridSmsTasksPerBlock;
+            sms_block_index * kForceSmsTasksPerBlock;
         int task_index = first_task_index
             + (threadIdx.x >> 5);
 
@@ -920,7 +919,7 @@ void computeForceHybridKernel(
         float3 viscosity_sum = make_float3(0.0f, 0.0f, 0.0f);
         CFData self_data;
 
-#if GSPH_USE_REGISTER_SMS && !GSPH_ENABLE_SAME_CELL_PAIR_FORCE && !(GSPH_ENABLE_SMS_LOCAL_MERGE && GSPH_ENABLE_SMS_LOCAL_MERGE_FORCE)
+#if GSPH_USE_REGISTER_SMS && !GSPH_USE_EXPERIMENTAL_FORCE
         {
             if (task_index >= __ldg(device_sms_task_count))
                 return;
@@ -949,9 +948,9 @@ void computeForceHybridKernel(
             }
 
             __shared__ float4 warp_staging_all[
-                kHybridSmsTasksPerBlock * 2 * kForceIndepTileCap];
+                kForceSmsTasksPerBlock * 2 * kForceIndepTileCap];
             __shared__ SmsSharedRowDesc shared_rows[
-                kHybridSmsTasksPerBlock][9];
+                kForceSmsTasksPerBlock][9];
 
             const float kernel_h = kDevSysPara.kernel;
             const float kernel_h2 = kDevSysPara.kernel_2;
@@ -970,48 +969,10 @@ void computeForceHybridKernel(
                 kDevSysPara.inv_cell_size, kernel_h2);
 
             int staged = 0;
-            while (true)
+            while (stream.stageBatch<kForceIndepFlushBatch, true>(
+                my_rows, micro_cell_offsets, task_lane, buffers, bmin, bmax,
+                cull_h2, warp_staging, staged))
             {
-                int neighbor_idx = 0;
-                const int filled = stream.nextBatch<kSmsTaskParticles>(
-                    my_rows, micro_cell_offsets,
-                    task_lane, 0, neighbor_idx);
-                if (filled == 0) break;
-
-                float4 cand_pos;
-                bool keep = false;
-                if (task_lane < filled)
-                {
-                    cand_pos = __ldg(&buffers.position_d[neighbor_idx]);
-                    const float cx =
-                        fminf(fmaxf(cand_pos.x, bmin.x), bmax.x)
-                        - cand_pos.x;
-                    const float cy =
-                        fminf(fmaxf(cand_pos.y, bmin.y), bmax.y)
-                        - cand_pos.y;
-                    const float cz =
-                        fminf(fmaxf(cand_pos.z, bmin.z), bmax.z)
-                        - cand_pos.z;
-                    keep = (cx * cx + cy * cy + cz * cz <= cull_h2);
-                }
-
-                const unsigned int keep_mask =
-                    __ballot_sync(kFullWarpMask, keep);
-                if (keep_mask == 0u) continue;
-
-                if (keep)
-                {
-                    unsigned int lanemask_lt;
-                    asm("mov.u32 %0, %%lanemask_lt;"
-                        : "=r"(lanemask_lt));
-                    const int dst =
-                        staged + __popc(keep_mask & lanemask_lt);
-                    warp_staging[dst] = cand_pos;
-                    warp_staging[kForceIndepTileCap + dst] =
-                        __ldg(&buffers.evaluated_velocity[neighbor_idx]);
-                }
-                staged += __popc(keep_mask);
-
                 if (staged >= kForceIndepFlushBatch)
                 {
                     __syncwarp(kFullWarpMask);
@@ -1082,8 +1043,7 @@ void computeForceHybridKernel(
             }
             return;
         }
-#endif
-
+#else
         const BlockTask task = block_tasks[task_index];
 
         ushort3 cell_pos = task.cell_pos;
@@ -1097,7 +1057,7 @@ void computeForceHybridKernel(
         int cell_end = cell_begin + cell_particle_count;
         const bool active = self_idx < cell_end;
 
-#if GSPH_USE_REGISTER_SMS
+#if GSPH_USE_EXPERIMENTAL_FORCE
         const int pair_first_idx = block_tasks[first_task_index].cell_begin
             + block_tasks[first_task_index].p_offset;
         const int fallback_self_idx =
@@ -1119,8 +1079,10 @@ void computeForceHybridKernel(
 #endif
 
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
+        // The pair kernel covers the entire physical cell, including TRA tails.
+        const int physical_end = cell_begin + __ldg(&cell_particle_counts[task.cellid]);
         const bool same_cell_pair_handled =
-            cell_particle_count <= kSameCellPairCapacity;
+            physical_end - cell_begin <= kSameCellPairCapacity;
         if (same_cell_pair_handled)
         {
             const int pair_self_idx = active ? self_idx : cell_end - 1;
@@ -1133,13 +1095,9 @@ void computeForceHybridKernel(
         }
 #endif
 
-#if GSPH_USE_REGISTER_SMS
-#if !GSPH_ENABLE_SAME_CELL_PAIR_FORCE && !(GSPH_ENABLE_SMS_LOCAL_MERGE && GSPH_ENABLE_SMS_LOCAL_MERGE_FORCE)
-        // Handled above.
-#else
-        // Fallback for experimental GSPH_ENABLE_SAME_CELL_PAIR_FORCE or
-        // GSPH_ENABLE_SMS_LOCAL_MERGE_FORCE configurations.
+#if GSPH_USE_EXPERIMENTAL_FORCE
         {
+            static_assert(kForceSmsTasksPerBlock == kSmsTasksPerBlock);
             __shared__ SmsNeighborIterator neighbor_iterator;
             __shared__ float4 neighbor_positions[kSmsBlockThreads];
             __shared__ float4 neighbor_velocities[kSmsBlockThreads];
@@ -1159,8 +1117,9 @@ void computeForceHybridKernel(
                 neighbor_iterator.initializeShared(
                     paired_bounds & 3,
                     (paired_bounds >> 2) & 3,
-                    (paired_bounds >> 4) & 3,
-                    (paired_bounds >> 6) & 3,
+                    // Historical paired_bounds retains only the first task's Y.
+                    // Both warps must see the union of their Y ranges.
+                    0, 3,
                     (paired_bounds >> 8) & 3,
                     (paired_bounds >> 10) & 3,
                     micro_cell_offsets,
@@ -1192,7 +1151,7 @@ void computeForceHybridKernel(
                             &pressure_sum, &viscosity_sum, &self_data,
                             neighbor_count
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
-                            , neighbor_begin, cell_begin, cell_end,
+                            , neighbor_begin, cell_begin, physical_end,
                             same_cell_pair_handled
 #endif
                             );
@@ -1243,7 +1202,7 @@ void computeForceHybridKernel(
                             task_base, &pressure_sum, &viscosity_sum,
                             &self_data, neighbor_count
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
-                            , neighbor_begin, cell_begin, cell_end,
+                            , neighbor_begin, cell_begin, physical_end,
                             same_cell_pair_handled
 #endif
                             );
@@ -1252,7 +1211,6 @@ void computeForceHybridKernel(
                 }
             }
         }
-#endif
 #else
         // Original shared-memory SMS path for both same-cell and different-cell tasks.
         const int is_same = task.isSame;
@@ -1260,18 +1218,13 @@ void computeForceHybridKernel(
             ? block_tasks[first_task_index].paired_bounds
             : task.paired_bounds;
         __shared__ SimForSharedData128 shared_data;
-        shared_data.initialize((iteration_bounds >> 8) & 3,
-                               (iteration_bounds >> 10) & 3,
-                               iteration_bounds & 3,
-                               (iteration_bounds >> 2) & 3,
-                               micro_cell_offsets, is_same, cell_offsets, cell_particle_counts,
+        shared_data.initialize(iteration_bounds, is_same != 0, micro_cell_offsets,
                                cell_pos, kDevSysPara.grid_size);
+        SimForSharedData128::Cursor cursor;
         while (true)
         {
-            __syncthreads();
-            int neighbor_count = shared_data.read32Data(
-                micro_cell_offsets, is_same, buffers);
-            __syncthreads();
+            const int neighbor_count = shared_data.readBatch(
+                micro_cell_offsets, is_same != 0, buffers, cursor);
             if (neighbor_count == 0) break;
             if (active)
             {
@@ -1316,6 +1269,7 @@ void computeForceHybridKernel(
             total_force *= kDevSysPara.mass;
             buffers.acceleration[self_idx] = total_force + surface_force;
         }
+#endif
     }
 }
 
@@ -1332,7 +1286,7 @@ void launchForceHybridKernel(
 {
     if (sms_only)
     {
-        computeForceHybridKernel<true><<<block_count, kHybridBlockThreads>>>(
+        computeForceHybridKernel<true><<<block_count, kForceBlockThreads>>>(
             micro_cell_offsets, tra_range, buffers, compact_indices,
             cell_offsets, cell_particle_counts, block_tasks,
             device_sms_task_count, device_middle, sms_self_indices
@@ -1343,7 +1297,7 @@ void launchForceHybridKernel(
     }
     else
     {
-        computeForceHybridKernel<false><<<block_count, kHybridBlockThreads>>>(
+        computeForceHybridKernel<false><<<block_count, kForceBlockThreads>>>(
             micro_cell_offsets, tra_range, buffers, compact_indices,
             cell_offsets, cell_particle_counts, block_tasks,
             device_sms_task_count, device_middle, sms_self_indices

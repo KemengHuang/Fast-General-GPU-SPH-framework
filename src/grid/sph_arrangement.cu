@@ -606,30 +606,21 @@ void countCellNum(int *hash, float4 *position, float inv_cell_size, ushort3 grid
 
 /****************************** Arrangement ******************************/
 
-Arrangement::Arrangement(ParticleBufferObject &buff_list, ParticleBufferObject &buff_temp,unsigned int nump, unsigned int nump_capacity, float inv_cell_size, ushort3 grid_size)
-    : buff_list_(buff_list), buff_temp_(buff_temp), nump_(nump), nump_capacity_(nump_capacity), cell_size_(1.0f / inv_cell_size), inv_cell_size_(inv_cell_size), grid_size_(grid_size)
+Arrangement::Arrangement(ParticleBufferObject &buff_list,
+                         ParticleBufferObject &buff_temp, unsigned int nump,
+                         unsigned int nump_capacity, float inv_cell_size,
+                         ushort3 grid_size)
+    : buff_list_(buff_list), buff_temp_(buff_temp), nump_(nump),
+      nump_capacity_(nump_capacity), inv_cell_size_(inv_cell_size),
+      grid_size_(grid_size)
 {
     numc_ = grid_size.x * grid_size.y * grid_size.z;
-
-    CUDA_SAFE_CALL(cudaMalloc(&d_sort_pairs_, nump_capacity_ * sizeof(uint2)));
-    CUDA_SAFE_CALL(cudaMalloc(&d_index_, nump_capacity_ * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&d_index_alt_, nump_capacity_ * sizeof(int)));
+    allocateParticleStorage();
 
     CUDA_SAFE_CALL(cudaMalloc(&d_block_reqs_, numc_ * sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc(&d_task_array_offset_32_, numc_ * sizeof(int)));
 #if GSPH_USE_REGISTER_SMS
     CUDA_SAFE_CALL(cudaMalloc(&d_active_sms_cells_, numc_ * sizeof(int)));
-#endif
-
-    const size_t task_capacity =
-        ceil_int(static_cast<int>(nump_capacity_), kSmsTaskParticles)
-        + numc_ + kHybridSmsTasksPerBlock + kSmsTasksPerBlock;
-    CUDA_SAFE_CALL(cudaMalloc(&d_block_task_,
-                              task_capacity * sizeof(BlockTask)));
-#if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
-    CUDA_SAFE_CALL(cudaMalloc(
-        &d_same_cell_force_accum_,
-        nump_capacity_ * sizeof(SameCellForceAccum)));
 #endif
 
     CUDA_SAFE_CALL(cudaMalloc(&d_hybrid_counts_, 3 * sizeof(int)));
@@ -646,11 +637,43 @@ Arrangement::Arrangement(ParticleBufferObject &buff_list, ParticleBufferObject &
     CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_, (numc_ + 1) * sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc(&d_cell_nump_, numc_ * sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_M, (numc_ * 64 + 1) * sizeof(int)));
-    d_cell_nump_M = d_cell_offset_M;
 
     allocateCubTempStorage();
 
     CUDA_SAFE_CALL(cudaMemset(d_hybrid_counts_, 0, 3 * sizeof(int)));
+}
+
+void Arrangement::allocateParticleStorage()
+{
+    // The default stream finishes reading all uint2 pairs in CountingSort_Result_M
+    // before knArrangeSmsTasks and knBuildHilbertSmsIndices write either view.
+    static_assert(sizeof(uint2) == 2 * sizeof(int));
+    CUDA_SAFE_CALL(cudaMalloc(&d_sort_pairs_, nump_capacity_ * sizeof(uint2)));
+    d_index_ = reinterpret_cast<int *>(d_sort_pairs_);
+    d_index_alt_ = d_index_ + nump_capacity_;
+
+    const size_t task_capacity =
+        ceil_int(static_cast<int>(nump_capacity_), kSmsTaskParticles)
+        + numc_ + kHybridSmsTasksPerBlock + kSmsTasksPerBlock;
+    CUDA_SAFE_CALL(cudaMalloc(&d_block_task_,
+                              task_capacity * sizeof(BlockTask)));
+#if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
+    CUDA_SAFE_CALL(cudaMalloc(
+        &d_same_cell_force_accum_,
+        nump_capacity_ * sizeof(SameCellForceAccum)));
+#endif
+}
+
+void Arrangement::freeParticleStorage()
+{
+    if (d_sort_pairs_) CUDA_SAFE_CALL(cudaFree(d_sort_pairs_));
+    if (d_block_task_) CUDA_SAFE_CALL(cudaFree(d_block_task_));
+    if (d_same_cell_force_accum_) CUDA_SAFE_CALL(cudaFree(d_same_cell_force_accum_));
+    d_sort_pairs_ = nullptr;
+    d_index_ = nullptr;
+    d_index_alt_ = nullptr;
+    d_block_task_ = nullptr;
+    d_same_cell_force_accum_ = nullptr;
 }
 
 void Arrangement::ensureLegacyBuffersAllocated()
@@ -694,7 +717,7 @@ Arrangement::~Arrangement()
     if (cell_type) CUDA_SAFE_CALL(cudaFree(cell_type));
     if (d_task_array_offset_32_) CUDA_SAFE_CALL(cudaFree(d_task_array_offset_32_));
     if (d_active_sms_cells_) CUDA_SAFE_CALL(cudaFree(d_active_sms_cells_));
-    if (d_sort_pairs_) CUDA_SAFE_CALL(cudaFree(d_sort_pairs_));
+    freeParticleStorage();
     if (d_p_offset_) CUDA_SAFE_CALL(cudaFree(d_p_offset_));
     if (d_p_offset_p) CUDA_SAFE_CALL(cudaFree(d_p_offset_p));
     if (hashp) CUDA_SAFE_CALL(cudaFree(hashp));
@@ -702,14 +725,8 @@ Arrangement::~Arrangement()
     if (d_hash_p) CUDA_SAFE_CALL(cudaFree(d_hash_p));
     if (d_start_index_) CUDA_SAFE_CALL(cudaFree(d_start_index_));
     if (d_end_index_) CUDA_SAFE_CALL(cudaFree(d_end_index_));
-    if (d_index_) CUDA_SAFE_CALL(cudaFree(d_index_));
-    if (d_index_alt_) CUDA_SAFE_CALL(cudaFree(d_index_alt_));
     if (d_block_reqs_) CUDA_SAFE_CALL(cudaFree(d_block_reqs_));
     if (d_breqs_offset_) CUDA_SAFE_CALL(cudaFree(d_breqs_offset_));
-    if (d_block_task_) CUDA_SAFE_CALL(cudaFree(d_block_task_));
-#if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
-    if (d_same_cell_force_accum_) CUDA_SAFE_CALL(cudaFree(d_same_cell_force_accum_));
-#endif
     if (d_num_block_) CUDA_SAFE_CALL(cudaFree(d_num_block_));
     if (d_hybrid_counts_) CUDA_SAFE_CALL(cudaFree(d_hybrid_counts_));
     d_hybrid_counts_ = nullptr;
@@ -727,7 +744,6 @@ Arrangement::~Arrangement()
     if (d_cell_nump_) CUDA_SAFE_CALL(cudaFree(d_cell_nump_));
     if (d_cell_offset_M) CUDA_SAFE_CALL(cudaFree(d_cell_offset_M));
     d_cell_offset_M = nullptr;
-    d_cell_nump_M = nullptr;
 
     if (d_cub_temp_) {
         CUDA_SAFE_CALL(cudaFree(d_cub_temp_));
@@ -1177,7 +1193,7 @@ void knArrangeSmsTasks(
         task.cell_pos = cell_pos;
         task.cell_begin = particle_begin;
         task.cell_particle_count = sms_particle_count;
-        task.p_offset = static_cast<unsigned short>(particle_offset);
+        task.p_offset = particle_offset;
         task.isSame = 0;
         task.xxi = static_cast<char>(min_x);
         task.xxx = static_cast<char>(max_x);
@@ -1223,19 +1239,11 @@ void judgeTask(BlockTask *block_tasks, const int *num_block)
     const int second_index = first_index + 1;
     if (second_index >= task_count)
     {
-        // Preserve the historical odd-tail descriptor semantics.
+        // Keep the historical odd-tail classification. Copy all bounds too:
+        // host diagnostics inspect the padded descriptor even for partial pairs.
         block_tasks[first_index].isSame = 1;
-        block_tasks[second_index].isSame = 1;
-        block_tasks[second_index].cellid =
-            block_tasks[first_index].cellid;
-        block_tasks[second_index].cell_pos =
-            block_tasks[first_index].cell_pos;
-        block_tasks[second_index].cell_begin =
-            block_tasks[first_index].cell_begin;
-        block_tasks[second_index].cell_particle_count =
-            block_tasks[first_index].cell_particle_count;
-        block_tasks[second_index].p_offset =
-            block_tasks[first_index].p_offset + kSmsTaskParticles;
+        block_tasks[second_index] = block_tasks[first_index];
+        block_tasks[second_index].p_offset += kSmsTaskParticles;
         return;
     }
 
@@ -1297,15 +1305,115 @@ __constant__ unsigned char kHilbert64[64] = {
     0x31, 0x21, 0x25, 0x35, 0x34, 0x24, 0x20, 0x30
 };
 
+__device__ __forceinline__ int hilbertParticle(
+    const int *prefix, const int *source, int index)
+{
+    int lo = 0;
+    #pragma unroll
+    for (int step = 32; step > 0; step >>= 1)
+        if (prefix[lo + step] <= index) lo += step;
+    return source[lo] + (index - prefix[lo]);
+}
+
+#if __CUDA_ARCH__ >= 800
+// Refine two neighboring Hilbert tasks by one balanced longest-axis KD cut.
+// Fixed-point coordinates are used only for grouping. Particle storage and
+// the order of all contributions to density and force remain unchanged.
+__device__ __forceinline__ int kdCoordinate(float value, float scale)
+{
+    // Clamp transient overshoots before integer conversion. A valid grid axis
+    // has at most 16384 coarse cells, with 256 bins per cell for this test.
+    return __float2int_rn(fminf(fmaxf(value * scale, 0.0f), 4194304.0f));
+}
+
+__device__ __forceinline__ int3 kdPoint(const float4 &p, float scale)
+{
+    return make_int3(kdCoordinate(p.x, scale),
+                     kdCoordinate(p.y, scale),
+                     kdCoordinate(p.z, scale));
+}
+
+__device__ __forceinline__ int kdSpan(int p, int q, bool lo_p, bool lo_q)
+{
+    constexpr int inf = 0x3fffffff;
+    const int min0 = __reduce_min_sync(kFullWarpMask, min(lo_p ? p : inf, lo_q ? q : inf));
+    const int max0 = __reduce_max_sync(kFullWarpMask, max(lo_p ? p : -inf, lo_q ? q : -inf));
+    const int min1 = __reduce_min_sync(kFullWarpMask, min(lo_p ? inf : p, lo_q ? inf : q));
+    const int max1 = __reduce_max_sync(kFullWarpMask, max(lo_p ? -inf : p, lo_q ? -inf : q));
+    return (max0 - min0) + (max1 - min1);
+}
+
+__device__ __forceinline__ void kdSplit(int lane, int a, int b,
+                                       const float4 *positions, float scale, int *out)
+{
+    const int3 p = kdPoint(__ldg(positions + a), scale);
+    const int3 q = kdPoint(__ldg(positions + b), scale);
+    const int minx = __reduce_min_sync(kFullWarpMask, min(p.x, q.x));
+    const int miny = __reduce_min_sync(kFullWarpMask, min(p.y, q.y));
+    const int minz = __reduce_min_sync(kFullWarpMask, min(p.z, q.z));
+    const int dx = __reduce_max_sync(kFullWarpMask, max(p.x, q.x)) - minx;
+    const int dy = __reduce_max_sync(kFullWarpMask, max(p.y, q.y)) - miny;
+    const int dz = __reduce_max_sync(kFullWarpMask, max(p.z, q.z)) - minz;
+    const int axis = dx >= max(dy, dz) ? 0 : (dy >= dz ? 1 : 2);
+    const int origin = axis == 0 ? minx : (axis == 1 ? miny : minz);
+    const int x = min(255, (axis == 0 ? p.x : (axis == 1 ? p.y : p.z)) - origin);
+    const int y = min(255, (axis == 0 ? q.x : (axis == 1 ? q.y : q.z)) - origin);
+
+    // Locate the 32nd order statistic in eight warp-wide ballots per half.
+    int pivot = 0;
+    #pragma unroll
+    for (int bit = 128; bit != 0; bit >>= 1)
+    {
+        const int threshold = pivot | bit;
+        const int n = __popc(__ballot_sync(kFullWarpMask, x < threshold))
+                    + __popc(__ballot_sync(kFullWarpMask, y < threshold));
+        if (n < 32) pivot = threshold;
+    }
+    // Break ties by original Hilbert lane order across the two warps.
+    const int smaller = __popc(__ballot_sync(kFullWarpMask, x < pivot))
+                      + __popc(__ballot_sync(kFullWarpMask, y < pivot));
+    const unsigned int ties0 = __ballot_sync(kFullWarpMask, x == pivot);
+    const unsigned int ties1 = __ballot_sync(kFullWarpMask, y == pivot);
+    const unsigned int lower = (1u << lane) - 1;
+    const bool left0 = x < pivot ||
+        (x == pivot && smaller + __popc(ties0 & lower) < 32);
+    const bool left1 = y < pivot ||
+        (y == pivot && smaller + __popc(ties0) + __popc(ties1 & lower) < 32);
+    const unsigned int mask0 = __ballot_sync(kFullWarpMask, left0);
+    const unsigned int mask1 = __ballot_sync(kFullWarpMask, left1);
+    if (mask0 != 0 && mask1 != 0)
+    {
+        const int before = kdSpan(p.x, q.x, true, false) +
+            kdSpan(p.y, q.y, true, false) + kdSpan(p.z, q.z, true, false);
+        const int after = kdSpan(p.x, q.x, left0, left1) +
+            kdSpan(p.y, q.y, left0, left1) + kdSpan(p.z, q.z, left0, left1);
+        // Avoid scattering the original self loads unless the combined
+        // bounding boxes shrink. The two stable partitions each have 32 items.
+        if (after < before)
+        {
+            const int off0 = __popc(mask0 & lower);
+            const int off1 = __popc(mask0) + __popc(mask1 & lower);
+            out[left0 ? off0 : 32 + lane - off0] = a;
+            out[left1 ? off1 : 64 + lane - off1] = b;
+            return;
+        }
+    }
+    out[lane] = a;
+    out[lane + 32] = b;
+}
+#endif
+
 __global__
 void knBuildHilbertSmsIndices(
     const int *__restrict__ micro_cell_offsets,
     const int *__restrict__ cell_offsets,
     const int *__restrict__ cell_particle_counts,
     const int *__restrict__ cell_task_counts,
+    const int *__restrict__ cell_task_offsets,
     const int *__restrict__ active_sms_cells,
     const int *__restrict__ active_sms_cell_count,
-    int *__restrict__ sms_self_indices)
+    int *__restrict__ sms_self_indices,
+    const float4 *__restrict__ positions, float inv_cell_size)
 {
     constexpr int kWarpsPerBlock = 4;
     __shared__ int s_raw_begin[kWarpsPerBlock][65];
@@ -1341,7 +1449,7 @@ void knBuildHilbertSmsIndices(
         s_raw_begin[warp_id][lane] =
             min(__ldg(&micro_cell_offsets[mc_base + lane]), sms_end);
         s_raw_begin[warp_id][32 + lane] =
-            min(__ldg(&micro_cell_offsets[mc_base + 32 + lane]), sms_end);
+            min(__ldg(&micro_cell_offsets[mc_base + kSmsTaskParticles + lane]), sms_end);
         if (lane == 0)
         {
             s_raw_begin[warp_id][64] = sms_end;
@@ -1377,18 +1485,29 @@ void knBuildHilbertSmsIndices(
         s_hilbert_prefix[warp_id][33 + lane] = half_total + p1;
         __syncwarp(kFullWarpMask);
 
-        for (int out_i = lane; out_i < particle_count; out_i += 32)
+        const int *prefix = s_hilbert_prefix[warp_id];
+        const int *source = s_hilbert_src[warp_id];
+        int base = 0;
+#if __CUDA_ARCH__ >= 800
+        // Only repartition globally aligned pairs from this cell. Leave the
+        // leading odd task and the tail alone so no particle changes task color.
+        if ((__ldg(&cell_task_offsets[cell_id]) & 1) != 0)
         {
-            int lo = 0;
-            #pragma unroll
-            for (int step = 32; step > 0; step >>= 1)
-            {
-                if (s_hilbert_prefix[warp_id][lo + step] <= out_i)
-                    lo += step;
-            }
-            sms_self_indices[cell_begin + out_i] =
-                s_hilbert_src[warp_id][lo]
-                + (out_i - s_hilbert_prefix[warp_id][lo]);
+            if (lane < particle_count)
+                sms_self_indices[cell_begin + lane] = hilbertParticle(prefix, source, lane);
+            base = kSmsTaskParticles;
+        }
+        for (; base + kSmsBlockThreads <= particle_count; base += kSmsBlockThreads)
+        {
+            const int a = hilbertParticle(prefix, source, base + lane);
+            const int b = hilbertParticle(prefix, source, base + 32 + lane);
+            kdSplit(lane, a, b, positions, 256.0f * inv_cell_size,
+                    sms_self_indices + cell_begin + base);
+        }
+#endif
+        for (int out_i = base + lane; out_i < particle_count; out_i += 32)
+        {
+            sms_self_indices[cell_begin + out_i] = hilbertParticle(prefix, source, out_i);
         }
         __syncwarp(kFullWarpMask);
     }
@@ -1439,8 +1558,8 @@ void Arrangement::arrangeSmsTasks(
     {
         knBuildHilbertSmsIndices<<<hilbert_blocks, 128>>>(
             micro_cell_offsets, cell_offsets, cell_particle_counts,
-            cell_task_counts, d_active_sms_cells_, d_num_sms_cells_,
-            d_index_alt_);
+            cell_task_counts, cell_task_offsets, d_active_sms_cells_, d_num_sms_cells_,
+            d_index_alt_, buff_list_.get_buff_list().position_d, inv_cell_size_);
     }
 #endif
 
@@ -2005,10 +2124,17 @@ int Arrangement::getSmsTaskCount() const
 SmsTaskPairStats Arrangement::getSmsTaskPairStats() const
 {
     SmsTaskPairStats stats;
-    int task_count = 0;
-    CUDA_SAFE_CALL(cudaMemcpy(
-        &task_count, d_num_cta_, sizeof(task_count),
-        cudaMemcpyDeviceToHost));
+#if HYBRID_DEVICE_GRID_SIZING
+    // Device-sized launches skip the host readback during the timed loop.
+    int counts[2];
+    CUDA_SAFE_CALL(cudaMemcpy(counts, d_hybrid_counts_, sizeof(counts), cudaMemcpyDeviceToHost));
+    stats.tra_particles = counts[0];
+    stats.sms_tasks = counts[1];
+#else
+    stats.tra_particles = middle_value_;
+    stats.sms_tasks = h_num_cta_;
+#endif
+    const int task_count = stats.sms_tasks;
     if (task_count <= 0) return stats;
 
     const int descriptor_count = task_count + (task_count & 1);
@@ -2016,10 +2142,6 @@ SmsTaskPairStats Arrangement::getSmsTaskPairStats() const
     CUDA_SAFE_CALL(cudaMemcpy(
         tasks.data(), d_block_task_,
         descriptor_count * sizeof(BlockTask), cudaMemcpyDeviceToHost));
-    std::vector<int> cell_particle_counts(numc_);
-    CUDA_SAFE_CALL(cudaMemcpy(
-        cell_particle_counts.data(), d_cell_nump_,
-        numc_ * sizeof(int), cudaMemcpyDeviceToHost));
     stats.total_pairs = (task_count + 1) / 2;
     for (int task_index = 0; task_index < task_count;
          task_index += kSmsTasksPerBlock)
@@ -2030,7 +2152,7 @@ SmsTaskPairStats Arrangement::getSmsTaskPairStats() const
         {
             ++stats.is_same_pairs;
             const int second_particle_count =
-                cell_particle_counts[first.cellid] - second.p_offset;
+                first.cell_particle_count - second.p_offset;
             if (second_particle_count >= kSmsTaskParticles)
                 ++stats.full_is_same_pairs;
             else
@@ -2052,59 +2174,23 @@ const BlockTask *Arrangement::getSmsTasks() const
 
 void Arrangement::resetNumParticle(unsigned int nump)
 {
-	nump_ = nump;
+    nump_ = nump;
+    if (nump_ <= nump_capacity_) return;
 
-	if (nump_capacity_ < nump_)
-	{
-		CUDA_SAFE_CALL(cudaFree(d_sort_pairs_));
-		CUDA_SAFE_CALL(cudaFree(d_index_));
-		CUDA_SAFE_CALL(cudaFree(d_index_alt_));
-		CUDA_SAFE_CALL(cudaFree(d_block_task_));
-#if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
-		CUDA_SAFE_CALL(cudaFree(d_same_cell_force_accum_));
-#endif
-		if (d_hash_)
-		{
-			CUDA_SAFE_CALL(cudaFree(d_hash_));
-			CUDA_SAFE_CALL(cudaMalloc(&d_hash_, nump_ * sizeof(int)));
-		}
-		if (hashp)
-		{
-			CUDA_SAFE_CALL(cudaFree(hashp));
-			CUDA_SAFE_CALL(cudaMalloc(&hashp, nump_ * sizeof(int)));
-		}
-		if (d_p_offset_)
-		{
-			CUDA_SAFE_CALL(cudaFree(d_p_offset_));
-			CUDA_SAFE_CALL(cudaMalloc(&d_p_offset_, nump_ * sizeof(int)));
-		}
-		if (d_hash_p)
-		{
-			CUDA_SAFE_CALL(cudaFree(d_hash_p));
-			CUDA_SAFE_CALL(cudaMalloc(&d_hash_p, nump_ * sizeof(int)));
-		}
-		if (d_p_offset_p)
-		{
-			CUDA_SAFE_CALL(cudaFree(d_p_offset_p));
-			CUDA_SAFE_CALL(cudaMalloc(&d_p_offset_p, nump_ * sizeof(int)));
-		}
+    freeParticleStorage();
+    nump_capacity_ = nump_;
+    allocateParticleStorage();
 
-		const size_t task_capacity =
-			ceil_int(static_cast<int>(nump_), kSmsTaskParticles)
-			+ numc_ + kHybridSmsTasksPerBlock + kSmsTasksPerBlock;
-		CUDA_SAFE_CALL(cudaMalloc(&d_block_task_,
-								  task_capacity * sizeof(BlockTask)));
-		CUDA_SAFE_CALL(cudaMalloc(&d_sort_pairs_, nump_ * sizeof(uint2)));
-		CUDA_SAFE_CALL(cudaMalloc(&d_index_, nump_ * sizeof(int)));
-		CUDA_SAFE_CALL(cudaMalloc(&d_index_alt_, nump_ * sizeof(int)));
-#if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
-		CUDA_SAFE_CALL(cudaMalloc(
-			&d_same_cell_force_accum_,
-			nump_ * sizeof(SameCellForceAccum)));
-#endif
-		nump_capacity_ = nump_;
-		allocateCubTempStorage();
-	}
+    // Only grow legacy buffers that have already been requested.
+    for (int **buffer : {&d_hash_, &hashp, &d_p_offset_, &d_hash_p, &d_p_offset_p})
+    {
+        if (*buffer)
+        {
+            CUDA_SAFE_CALL(cudaFree(*buffer));
+            CUDA_SAFE_CALL(cudaMalloc(buffer, nump_capacity_ * sizeof(int)));
+        }
+    }
+    allocateCubTempStorage();
 }
 
 void Arrangement::calculateHash()

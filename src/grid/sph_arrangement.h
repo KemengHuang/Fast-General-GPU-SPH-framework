@@ -16,6 +16,8 @@ namespace sph
 
 struct SmsTaskPairStats
 {
+    int tra_particles = 0;
+    int sms_tasks = 0;
     int total_pairs = 0;
     int same_cell_pairs = 0;
     int is_same_pairs = 0;
@@ -36,6 +38,8 @@ public:
                 ushort3 grid_size);
 
     ~Arrangement();
+    Arrangement(const Arrangement &) = delete;
+    Arrangement &operator=(const Arrangement &) = delete;
 
     // Live per-frame arrangement path.
     void arrangeHybridFrame();
@@ -106,6 +110,8 @@ private:
                                 int* d_task_array_offset, int cta_size);
     void arrangeBlockTasksFloat();
     void allocateCubTempStorage();
+    void allocateParticleStorage();
+    void freeParticleStorage();
     void ensureLegacyBuffersAllocated();
 
     void CSCalculateRequiredCTAsFixed(int *cat_offset, int* d_cta_reqs, int cta_size);
@@ -115,8 +121,7 @@ private:
     unsigned int nump_ = 0U;        // #particles
     unsigned int nump_capacity_ = 0U;
     unsigned int numc_ = 0U;        // #cells
-    float cell_size_ = 0.0f;
-    float inv_cell_size_ = 0.0f;    // 1.0f / cell_size_, precomputed to avoid per-thread division
+    float inv_cell_size_ = 0.0f;
     ushort3 grid_size_{};
     int middle_value_ = 0;
     int* h_middle_value_pinned_ = nullptr; // [1] pinned host buffer for async D2H of middle_value_
@@ -131,7 +136,9 @@ private:
     cudaEvent_t counts_ready_event_ = nullptr;
     int* d_cell_offset_ = nullptr;   // [numc + 1] offset in memory of particles in each cell
     int* d_cell_nump_ = nullptr;     // [numc] number of particles in each cell
-    uint2* d_sort_pairs_ = nullptr;  // [nump_capacity] packed (micro_cell, intra_cell_offset)
+    // Owns one scratch allocation. After scatter its two halves hold the TRA
+    // and SMS indices. Only the owner is freed, even if radix sort swaps views.
+    uint2* d_sort_pairs_ = nullptr;
     int* d_active_sms_cells_ = nullptr; // [numc] compact non-empty SMS coarse cells
     int* d_p_offset_ = nullptr;      // lazy legacy buffer
 
@@ -149,7 +156,6 @@ private:
     int *cell_num_ = nullptr;
     int *cell_num_two = nullptr;     // lazy legacy buffer
     int *cell_type = nullptr;        // lazy legacy buffer
-    int* d_cell_nump_M = nullptr;    // aliases d_cell_offset_M (in-place scan)
     int* d_cell_offset_M = nullptr;
 
     int* d_task_array_offset_32_ = nullptr; // [numc] result of prescan

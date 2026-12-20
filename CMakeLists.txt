@@ -49,6 +49,8 @@ else()
     list(APPEND gsph_SOURCES ${gsph_RENDER_DEPENDENCIES})
 endif()
 target_sources(gsph PRIVATE ${gsph_SOURCES})
+# scan_kern.cuh includes this implementation in the scan.cu translation unit.
+set_source_files_properties(src/cuda_prescan/prefix_sum.cu PROPERTIES HEADER_FILE_ONLY ON)
 
 if(GSPH_HEADLESS)
     target_compile_definitions(gsph PRIVATE GSPH_HEADLESS=1)
@@ -58,6 +60,12 @@ endif()
 target_compile_definitions(gsph PRIVATE
     GSPH_PROJECT_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
+
+option(HYBRID_DEVICE_GRID_SIZING
+    "Use conservative grids without the per-frame host count readback" OFF)
+if(HYBRID_DEVICE_GRID_SIZING)
+    target_compile_definitions(gsph PRIVATE HYBRID_DEVICE_GRID_SIZING=1)
+endif()
 
 option(GSPH_USE_REGISTER_SMS
     "Use register-resident iterator state for the SMS density/force path" ON)
@@ -77,7 +85,7 @@ else()
         GSPH_ENABLE_HISTORICAL_ISSAME=0)
 endif()
 option(GSPH_ENABLE_SMS_LOCAL_MERGE
-    "Use cooperative shared staging for isSame density pairs" ON)
+    "Allow experimental cooperative isSame force staging" ON)
 if(GSPH_ENABLE_SMS_LOCAL_MERGE)
     target_compile_definitions(gsph PRIVATE GSPH_ENABLE_SMS_LOCAL_MERGE=1)
 else()
@@ -154,7 +162,9 @@ target_compile_options(gsph PRIVATE
 # MSVC-specific CUDA flags (disable noisy warnings)
 if(MSVC)
     target_compile_options(gsph PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
         $<$<COMPILE_LANGUAGE:CUDA>:
+            -Xcompiler="/utf-8"
             -Xcompiler="/Zc:preprocessor"
             -DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING
             -Xcudafe "--display_error_number --diag_suppress=2642"
@@ -184,4 +194,14 @@ if(NOT GSPH_HEADLESS)
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders
             $<TARGET_FILE_DIR:gsph>/shaders
     )
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME hybrid_regression COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/hybrid_regression.py" "$<TARGET_FILE:gsph>")
+        set_tests_properties(hybrid_regression PROPERTIES LABELS "cuda" TIMEOUT 180)
+    endif()
 endif()

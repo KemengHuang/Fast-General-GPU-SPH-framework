@@ -235,17 +235,9 @@ void reshape_func(GLint width, GLint height)
 
 void keyboard_func(unsigned char key, int x, int y)
 {
-    if (key == 't')
+    if (key == 't' && !sph_system->isRunning())
     {
-        sph_system->tick();
-
-        //for (size_t i = 0; i < 4; ++i)
-        //{
-        //    float3 pos = sph->get_position(i);
-        //    printf("(%f, %f, %f) \n", pos.x, pos.y, pos.z);
-        //}
-        //printf("\n");
-        printf("--------\n");
+        sph_system->tick(true);
     }
 
     if (key == ' ')

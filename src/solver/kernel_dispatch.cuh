@@ -16,8 +16,10 @@
 namespace sph
 {
 
-
-
+// Axis samples are concatenated in X, Y, Z order. The inactive scatter
+// buffer provides temporary device storage until the first grid sort.
+void initializeFluidBlock(ParticleBufferList buffers, float4 *scratch,
+                          const float *axes, uint3 dims, uint begin);
 
 void BuffInit(ParticleBufferList buff_list_n, int nm);
 

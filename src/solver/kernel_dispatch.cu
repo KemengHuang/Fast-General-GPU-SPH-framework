@@ -184,20 +184,21 @@ struct HybridLaunchConfig {
     bool sms_only;
 };
 
+template<int BlockThreads>
 HybridLaunchConfig makeHybridLaunchConfig(int tra_particle_count,
                                            int sms_task_count,
                                            int sms_task_bound)
 {
-    const int tra_block_count = ceil_int(
-        tra_particle_count, kHybridBlockThreads);
+    constexpr int tasks_per_block = BlockThreads / kSmsTaskParticles;
+    const int tra_block_count = ceil_int(tra_particle_count, BlockThreads);
 #if HYBRID_DEVICE_GRID_SIZING
     (void)sms_task_count;
     return {tra_block_count + ceil_int(
-                sms_task_bound, kHybridSmsTasksPerBlock), false};
+        sms_task_bound, tasks_per_block), false};
 #else
     (void)sms_task_bound;
     return {tra_block_count + ceil_int(
-                sms_task_count, kHybridSmsTasksPerBlock),
+        sms_task_count, tasks_per_block),
             tra_particle_count == 0};
 #endif
 }
@@ -211,7 +212,7 @@ void computeDensityHybrid(
     const int *device_sms_task_count, const int *device_middle,
     int sms_task_upper_bound, const int *sms_self_indices)
 {
-    const HybridLaunchConfig config = makeHybridLaunchConfig(
+    const HybridLaunchConfig config = makeHybridLaunchConfig<kHybridBlockThreads>(
         tra_range.end - tra_range.begin, sms_task_count,
         sms_task_upper_bound);
     if (config.block_count <= 0) return;
@@ -238,7 +239,7 @@ void computeForceHybrid(
         cell_count, buffers, cell_offsets, cell_particle_counts,
         same_cell_force_accum);
 #endif
-    const HybridLaunchConfig config = makeHybridLaunchConfig(
+    const HybridLaunchConfig config = makeHybridLaunchConfig<kForceBlockThreads>(
         tra_range.end - tra_range.begin, sms_task_count,
         sms_task_upper_bound);
     if (config.block_count <= 0) return;

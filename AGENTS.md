@@ -12,9 +12,9 @@ GLUT/GLEW rendering, and JSON-based scene configuration.
 
 | Path | Purpose |
 |------|---------|
-| `src/main.cpp` | Common CLI entry point; dispatches compile-time headless or optional GUI mode |
+| `src/main.cpp` | Common CLI entry point (`--benchmark N` / `--headless N`, `--scene <path>` / `-s <path>`); dispatches headless or optional GUI mode |
 | `src/` | All project source and headers |
-| `src/core/` | Shared utilities: CUDA helpers, math, parameters, timers |
+| `src/core/` | Shared utilities: CUDA helpers, math, parameters, runtime asset path resolver (`runtime_path.h`), timers |
 | `src/cuda_prescan/` | Prefix-sum helpers used by `grid/sph_arrangement.cu` (`scan.cu` is compiled; `prefix_sum.cu` is header-guarded and included by `scan.cu`) |
 | `src/grid/` | Uniform-grid construction and particle sorting (`sph_arrangement`) |
 | `src/io/` | GPU model loader/reader and statistics I/O |
@@ -40,8 +40,8 @@ GLUT/GLEW rendering, and JSON-based scene configuration.
   files from the toolkit itself, without copying them into the VS2022 installation.
 - **OS:** Windows 10/11
 - **IDE:** Visual Studio 2022 Community
-- **CUDA:** 12.x (tested with 12.4.131)
-- **CMake:** >= 3.18
+- **CUDA:** 12.x / 13.x (tested with 12.4.131 and 13.2.51)
+- **CMake:** >= 3.18 (>= 3.21 for `CMakePresets.json`)
 - **MSBuild:** Visual Studio 2022 toolset
 - **vcpkg packages:** `jsoncpp`; GUI builds also need `glew` and `freeglut` (x64-windows)
 
@@ -71,14 +71,18 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 ^
 cmake --build build --config Release
 ```
 
-The executable is `build/Release/gsph.exe`. The VS startup project is set to `gsph` and the
-debugger working directory is `$(OutDir)`.
+The executable is `build/Release/gsph.exe` (or `build/<preset-name>/Release/gsph.exe` when using
+presets). The VS startup project is set to `gsph` and `VS_DEBUGGER_WORKING_DIRECTORY` points to
+`${CMAKE_CURRENT_SOURCE_DIR}` (the project root).
 
 ## Runtime Assets
 
-`CMakeLists.txt` always copies `assets/`. GUI builds also copy `shaders/`; headless builds do not.
-All builds need the scene/statistics JSON files below; GUI builds additionally load
-`ball32.png` and ship the shader directory:
+`src/core/runtime_path.h` (`sph::resolveRuntimePath`) resolves relative asset paths against the
+compile-time `GSPH_PROJECT_ROOT_DIR` first during local development (so editing JSON files under
+`<project-root>/assets/` takes effect immediately without rebuilding), falling back to the current
+working directory and the executable directory for standalone packaged distributions.
+`CMakeLists.txt` also copies `assets/` (and `shaders/` for GUI builds) next to `gsph.exe` at
+`POST_BUILD` time for portable packaging:
 
 - `scene_default.json`
 - `scene_default1.json`
@@ -89,41 +93,53 @@ All builds need the scene/statistics JSON files below; GUI builds additionally l
 - `shaders/particle.vs`
 - `shaders/particle.fs`
 
-These paths are also hard-coded in:
+Default paths are defined in:
 
-- `src/simulation/sph_hybrid_system.cpp` (`kDefaultSceneFileName`, `ball32.png`)
-- `src/io/gpu_model.cu` (statistics JSONs)
+- `src/simulation/sph_hybrid_system.cpp` (`kDefaultSceneFileName`, resolved via `resolveRuntimePath`; override at runtime with `--scene <path>` or `-s <path>`)
+- `src/render/sph_hybrid_system_gl.cpp` (`assets/ball32.png`, resolved via `resolveRuntimePath`)
+- `src/io/gpu_model.cu` / `src/io/gpu_model_reader.cpp` (statistics JSONs, resolved via `resolveRuntimePath`)
 
 ## Important Implementation Notes
 
 - **`GSPH_HEADLESS=ON` is a compile-time graphics boundary.** CMake skips GL/GLEW/GLUT lookup
-  and linking, excludes `src/render/` and lodepng, defines `GSPH_HEADLESS=1`, and omits all
-  GL/CUDA-GL members and calls from `HybridSystem`. The headless executable defaults to a
-  200-frame benchmark and accepts `--benchmark N` / `--headless N`.
+  and linking, excludes `src/render/` and lodepng, defines `GSPH_HEADLESS=1`, omits all
+  GL/CUDA-GL members and calls from `HybridSystem`, and skips allocating unused device
+  `final_position` and `color` buffers. Both headless and GUI executables accept
+  `--benchmark N` / `--headless N` and `--scene <path>` / `-s <path>`; the headless executable
+  defaults to a 200-frame benchmark. Scene JSON files may optionally override `kernel`,
+  `time_step`, `rest_density`, `gas_constant`, `viscosity`, and `wall_damping`, and omit
+  `xx`/`yy`/`zz` (auto-derived from `fluid_block` bounds).
 - **CUDA textures were removed.** Older versions used `tex1Dfetch`; the current code reads
   particle data directly from global memory (`buff_list.position_d[idx]`,
   `buff_list.evaluated_velocity[idx]`). Do not reintroduce texture references.
 - **Default scene is heavy.** `assets/scene_default.json` generates ~3.94M particles and may
-  take a while to initialize. For quick iteration, use a smaller scene.
-- **Grid-cell lookup uses precomputed reciprocals.** `ParticlePos2CellPos*` take
-  `inv_cell_size` (multiplication), not `cell_size` (division); `SystemParameter::inv_cell_size`
-  and `Arrangement::inv_cell_size_` are computed once at init.
+  take a while to initialize. For quick iteration, pass `--scene <smaller-scene.json>`.
+- **Grid-cell lookup uses precomputed reciprocals and safe boundary clamping.**
+  `ParticlePos2CellPos*` and `ParticlePos2CellIdx*` take `inv_cell_size` (multiplication) and
+  clamp coordinates into `[0, grid_limit - 1]` to prevent negative-float-to-`ushort` UB and
+  out-of-bounds `-1` histogram writes; `CellPos2CellIdx*` continue to return `kInvalidCellIdx`
+  for out-of-domain neighbor-cell queries.
 - **`position_d.w` stores 1/density, not density.** The density pass writes the reciprocal
   (after the SMS-side clamp); the force pass and the integration kernels multiply by it
   (`a * w` instead of `a / w`), eliminating the per-neighbor-pair reciprocal. Any new consumer
   that needs the actual density must invert it at the use site.
 - **Do not hand-pipeline the SMS register-path loops with prefetching**: it pushes the force
-  kernel to 96 registers and roughly halves throughput (measured 2026-08-27). A 64-neighbor
-  batch variant (`shared_pos[128]`) was also evaluated and reverted — no measurable win.
-- **The production SMS layout is fixed at 32 particles per task and 64 threads per block.**
-  The historical `judgeTask` kernel is the sole `isSame` authority: globally aligned pairs are
-  marked when their `cellid` values match, the first descriptor receives the historical combined
-  bounds in `paired_bounds`, and an odd tail gets a padded partner. Do not add a spatial-volume or
-  cost heuristic to this decision. The optimized kernel assigns one thread per pair. Density uses
-  cooperative staging by default; force uses the preserved original bounds and independent
-  register traversal because force staging regressed on RTX 5090. `GSPH_ENABLE_HISTORICAL_ISSAME`
-  controls classification/colors, while `GSPH_ENABLE_SMS_LOCAL_MERGE` controls density staging.
-  `GSPH_USE_REGISTER_SMS` selects the register/hybrid or legacy fully shared A/B path.
+  kernel to 96 registers and roughly halves throughput (measured 2026-08-27).
+- **Production SMS CTA & traversal architecture (`GSPH_USE_REGISTER_SMS`).**
+  Tasks are fixed at 32 particles (`1` warp) per task. The legacy shared-memory baseline
+  (`GSPH_USE_REGISTER_SMS=OFF`) uses 64 threads (`2` tasks) per block, whereas the default
+  register/hybrid path (`GSPH_USE_REGISTER_SMS=ON`) uses lock-free **256-thread (`8`-warp /
+  `8`-task) CTAs** (`kHybridBlockThreads = 256`) with zero cross-warp `BAR.SYNC` stalls:
+  - `knBuildHilbertSmsIndices` starts from the `4x4x4` Hilbert order (`kHilbert64`).
+    On sm_80+ a stable longest-axis median split may regroup the 64 self indices in
+    a globally aligned, full same-cell task pair. Keep leading odd tasks and partial
+    tails in Hilbert order. The split affects neither physical storage nor neighbor
+    accumulation order. Its integer coordinates are for scheduling only.
+  - Each warp streams tight AABB-culled neighbors through constant-base warp-private shared tiles
+    (`SmsWarpSharedNeighborStream`: 95-slot / 64-batch in density, 79-slot / 48-batch in force).
+  - The historical `judgeTask` kernel remains the sole `isSame` classification/coloring authority
+    on globally aligned task pairs (`kSmsTasksPerBlock = 2`), packing combined bounds into
+    `paired_bounds` and padding an odd tail. Do not add a spatial-volume heuristic to `judgeTask`.
 - **Preserve the historical task colors.** The density pass colors `isSame` SMS tasks cyan,
   independent SMS tasks yellow, and TRA particles magenta. These colors are a visual scheduler
   diagnostic, not merely presentation styling. GUI builds retain all three writes; headless
@@ -170,46 +186,63 @@ These paths are also hard-coded in:
   `get_detailed_time_` for maximum throughput.
 - **The leftover benchmark file** (`combine666...txt`) and its locked file handle were removed;
   the file is no longer opened at startup.
-- **Per-frame scalar D2H data is contiguous.** `middle_value_` and `h_num_cta_` occupy one device
-  `int2` and are copied to one pinned `int2` with a single `cudaMemcpyAsync` followed by the
-  existing stream sync. Do not split this back into two 4-byte transfers.
+- **Per-frame scalar D2H data is contiguous and overlapped with tail setup.** `d_hybrid_counts_`
+  stores `[d_middle_value_, d_num_cta_, d_num_sms_cells_]`; the first two ints are copied to
+  pinned `h_hybrid_counts_pinned_` with a single 8-byte `cudaMemcpyAsync` + `counts_ready_event_`
+  recorded immediately before enqueuing `judgeTask` and `knBuildHilbertSmsIndices`, hiding PCIe
+  D2H and host wakeup latency behind GPU execution. Do not split this back into two transfers.
 - **Hybrid kernel launch sizing.** The density/force hybrid kernels read the TRA/SMS split
   point (`d_middle_value_`) and the SMS task count (`d_num_cta_`) directly from device memory
-  and size their own branch split; `HYBRID_DEVICE_GRID_SIZING` in `src/core/sph_utils.cuh`
-  selects the host-side strategy. `0` (default) keeps one pinned async readback + stream sync
+  and size their own branch split; the CMake option `HYBRID_DEVICE_GRID_SIZING`
+  selects the host-side strategy. `0` (default) keeps one pinned async readback + event sync
   per frame and launches exact grids; `1` over-provisions the grids and skips the sync.
-  Measured on RTX 4090 / 3.94M particles, `0` is ~2% faster (over-provisioned block scheduling
-  costs more than the sync).
-- **Tuned launch bounds are enabled on the hybrid kernels:** density uses
-  `__launch_bounds__(64, 24)` and force uses `__launch_bounds__(64, 14)`. The final headless
-  register build on RTX 5090 / `sm_120` is spill-free: density uses 39 registers for the mixed
-  template and 38 for SMS-only with 2336 B shared; force uses 67 registers and 3328 B shared.
-  Recheck with `cuobjdump -res-usage` after kernel edits or when changing the target architecture.
+- **Tuned launch bounds are enabled on the hybrid kernels:** for `GSPH_USE_REGISTER_SMS=ON`
+  (`kHybridBlockThreads = 256`), density uses `__launch_bounds__(256, 6)` and force uses
+  `__launch_bounds__(256, 4)`. On RTX 5090 / `sm_120`, both builds are spill-free (`STACK:0
+  LOCAL:0`): mixed density uses 40 registers and 13,760 B shared (6 CTAs/SM = 100%
+  occupancy), force uses 60 registers and 21,824 B shared (4 CTAs/SM = 32 warps/SM). Recheck
+  with `cuobjdump -res-usage` after kernel edits or when changing the target architecture.
 - **Invariant SPH coefficients are precomputed on the host.** The live kernels consume
   `inv_rest_density`, `density_scale`, `half_spiky_value`, `viscosity_visco_value`,
   `grad_color_scale`, and `lplc_color_scale`; do not re-expand these into per-particle products
   or division.
-- **Live scheduling avoids redundant memory traffic.** Empty cells return before coordinate and
-  neighbor work; six axial neighbors use direct linear offsets; the physical sort no longer
-  stores a temporary coarse-cell offset that the next pass immediately overwrites.
+- **Streamlined `arrangeHybridFrame()` and reduced memory footprint (>340 MB saved).**
+  `sortParticlesMicroGrid()` uses `__match_any_sync` warp-aggregated atomics, packed 64-bit
+  `uint2` `(micro_cell, offset)` pairs, in-place `cub::DeviceScan::ExclusiveSum` on
+  `d_cell_offset_M` (eliminating the separate 40.3 MB `d_cell_nump_M`), and `.cs` streaming
+  loads/stores in `CountingSort_Result_M` (keeping sorted `position_d` L2-resident and omitting
+  scattered `hash_new` writes). `knBuildCoarseCellsAndBlockReqs` fuses coarse-cell info with
+  6-neighbor task estimation, and `knArrangeSmsTasks` fuses single-pass TRA stream compaction
+  (eliminating the 4-kernel `CountingSortCUDA_Two9_M`), active SMS cell compaction, and binary
+  search on `d_cell_offset_M`. The two index arrays are disjoint views of `d_sort_pairs_`
+  after scatter. Only the allocation owner may be freed. Keep the next sort ordered after
+  both physics passes. GUI double-buffering shares a single `color` buffer.
 - **Thrust has been removed.** All scans and legacy key/pair sorts use CUB. `Arrangement`
   allocates one `d_cub_temp_` buffer at initialization sized to the maximum of every
-  `DeviceScan`/`DeviceRadixSort` request, plus persistent key/value alternate buffers. Do not
+  `DeviceScan`/`DeviceRadixSort` request, plus persistent index alternate buffers. Do not
   reintroduce per-frame CUB temp queries/allocations or Thrust headers.
 - **The same-cell pair-force prototype is experimental and off by default.**
   `GSPH_ENABLE_SAME_CELL_PAIR_FORCE=ON` computes same-cell pairs once using shared atomics, but
   measured ~35.5 ms/frame versus ~22.8 ms for the normal gather force. It is retained only as a
   reproducible research path, not as an optimized configuration.
-- **Particle buffers are sized by exact particle count.** `initializeScene` counts the fluid
-  blocks before allocating; `recomm_nump` in the scene JSON is only a fallback. (Previously
-  `recomm_nump: 15500000` over-allocated ~1.9 GB of device/pinned memory for the default
-  3.94M-particle scene.)
-- **Velocity/acceleration limiters are proper clamps.** `knIntegrateVelocity*` clamp
-  `|v|`/`|a|` to `sqrt(limit)` (`limit` is the squared-magnitude bound). Before, they scaled
-  by a constant `1/sqrt(limit)`, crushing any over-limit velocity to a fixed small value.
-- **Benchmark mode no longer syncs per frame.** `runBenchmark` collects per-stage CUDA-event
-  timings from 5 warm-up frames and measures wall-clock FPS over the remaining frames with a
-  single final `cudaDeviceSynchronize`.
+- **Scene initialization.** `FluidLattice` samples each axis using FP32 addition. The CUDA
+  initializer expands the Cartesian product in Z-fastest order and borrows the inactive
+  scatter position buffer for the axis upload. `recomm_nump` is a legacy hint. Only the GUI
+  fallback needs a pinned host particle buffer.
+- **Experimental force staging.** Pair-once and cooperative force staging require
+  `kForceBlockThreads = 64`. Keep the host launch count and device task indexing in sync.
+  The default register kernels still use 256 threads. Run `ctest --test-dir build/local-headless
+  -C Release --output-on-failure` for the small scheduling and density regression cases.
+- **Velocity/acceleration limiters match reference commit `e8e65e62`.** `knIntegrateVelocityE`
+  and `knIntegrateVelocitySimWave` scale over-limit accelerations/velocities (`speed > acc_limit`
+  or `speed > vel_limit`, where `limit` is squared magnitude) by `1.0f / sqrtf(limit)`, matching
+  `e8e65e62` wall-impact damping against the stiff `alpha = 2e7` boundary penalty spring. Do not
+  change this back to `sqrtf(limit / speed)` without retuning wall parameters: doing so causes
+  violent wall-rebound spray (~107k airborne TRA particles instead of ~3.7k at frame 200).
+- **Benchmark timing.** `runBenchmark` takes stage averages from up to five warm-up frames.
+  The measured loop retains the exact-grid count wait but drops the end-of-frame timing wait
+  and drains with a final `cudaDeviceSynchronize`. The fourth checksum is the sum of reciprocal
+  densities. The fifth is order-dependent.
 - **Detailed timing is off by default.** Set `get_detailed_time_ = true` in
   `src/simulation/sph_hybrid_system.h` only when you need per-stage timing; it still inserts a
   per-frame `cudaEventSynchronize`.

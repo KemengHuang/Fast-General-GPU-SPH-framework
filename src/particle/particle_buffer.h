@@ -59,21 +59,19 @@ enum condition { FLUID, SOLID };
 // For a paired block, the first descriptor stores the combined search bounds
 // in paired_bounds while its hot x/y/z fields retain the original task bounds.
 struct BlockTask {
-    char isSame;
-    // Six 2-bit paired bounds fit in padding that precedes cellid. The hot
-    // x/y/z fields stay original; cached cell metadata brings the task to 32 B.
-    unsigned short paired_bounds;
     int cellid;
+    int cell_begin;
+    int cell_particle_count;  // SMS prefix only; a sparse tail may belong to TRA.
+    int p_offset;             // Dense cells can contain more than 65535 particles.
     ushort3 cell_pos;
-    unsigned short p_offset;
+    unsigned short paired_bounds;
+    unsigned short isSame;    // Fill the descriptor with no uninitialized tail padding.
     char xxi;
     char xxx;
     char yyi;
     char yyy;
     char zzi;
     char zzz;
-    int cell_begin;
-    int cell_particle_count;
 };
 
 struct SameCellForceAccum

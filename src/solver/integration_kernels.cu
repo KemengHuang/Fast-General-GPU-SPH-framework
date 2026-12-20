@@ -3,6 +3,50 @@
 #include "solver/kernel_common.cuh"
 
 namespace sph {
+
+namespace {
+
+__global__ void initializeFluidBlockKernel(ParticleBufferList buffers,
+                                            const float *axes, uint3 dims,
+                                            uint begin, uint count)
+{
+    const uint local = blockIdx.x * blockDim.x + threadIdx.x;
+    if (local >= count) return;
+
+    // Preserve the original nested loops: Z advances fastest, then Y, then X.
+    const uint xy = local / dims.z;
+    const float4 pos = make_float4(axes[xy / dims.y],
+                                   axes[dims.x + xy % dims.y],
+                                   axes[dims.x + dims.y + local % dims.z], 0.0f);
+    const uint idx = begin + local;
+    buffers.position_d[idx] = pos;
+    buffers.velocity[idx] = make_float3(0.0f, 0.0f, 0.0f);
+    buffers.evaluated_velocity[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    buffers.acceleration[idx] = make_float3(0.0f, 0.0f, 0.0f);
+#if !GSPH_HEADLESS
+    buffers.final_position[idx] =
+        make_float3(pos.x, pos.y, pos.z) * kDevSysPara.sim_ratio + kDevSysPara.sim_origin;
+    buffers.color[idx] = COLORA(0.6f, 0.6f, 0.6f, 1.0f);
+#endif
+}
+
+} // namespace
+
+void initializeFluidBlock(ParticleBufferList buffers, float4 *scratch,
+                          const float *axes, uint3 dims, uint begin)
+{
+    // For nonempty blocks nx + ny + nz <= 3 * nx * ny * nz. The inactive
+    // float4 array holds at least four floats per particle. Reuse is ordered
+    // on the same stream for successive fluid blocks and the first scatter.
+    const size_t samples = static_cast<size_t>(dims.x) + dims.y + dims.z;
+    CUDA_SAFE_CALL(cudaMemcpy(scratch, axes, samples * sizeof(float), cudaMemcpyHostToDevice));
+    const uint count = dims.x * dims.y * dims.z;
+    constexpr int threads = 256;
+    initializeFluidBlockKernel<<<ceil_int(count, threads), threads>>>(
+        buffers, reinterpret_cast<const float *>(scratch), dims, begin, count);
+    CUDA_SAFE_CALL(cudaGetLastError());
+}
+
 __global__ //__launch_bounds__(kDefaultNumThreadSMS, kDefulatMinBlocksSMS)
 void knInit(ParticleBufferList buff_list, int nump)
 {

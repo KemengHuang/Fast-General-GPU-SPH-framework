@@ -25,4 +25,10 @@
 #define GSPH_ENABLE_SAME_CELL_PAIR_FORCE 0
 #endif
 
+// The experimental force iterators own exactly two tasks per CTA. Keep this
+// decision identical in the scheduler, host launch code and CUDA kernels.
+#define GSPH_USE_EXPERIMENTAL_FORCE \
+    (GSPH_ENABLE_SAME_CELL_PAIR_FORCE || \
+     (GSPH_USE_REGISTER_SMS && GSPH_ENABLE_SMS_LOCAL_MERGE && GSPH_ENABLE_SMS_LOCAL_MERGE_FORCE))
+
 #endif // GSPH_COMPILE_CONFIG_H_

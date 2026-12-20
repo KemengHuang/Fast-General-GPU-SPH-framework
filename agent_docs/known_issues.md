@@ -1,67 +1,101 @@
 # Known Issues & Future Work
 
-Tracked from the 2026-08-27 analysis/optimization pass (commit `efb8c0a`).
-Items are ordered by severity, not by priority.
+Tracked from the 2026-08-27 analysis pass (`efb8c0a`) and updated after the 2026-12-20 system
+audit, `arrangeHybridFrame()` overhaul, and reference parity pass (`c6c0afb`).
 
-## Correctness landmines (dead code, live triggers)
+## Resolved in `c6c0afb` (2026-12-20)
 
-1. **Broken legacy SMS kernels are still launchable.** `knComputeDensitySMS/SMS64`
+- **Grid coordinate clamping & negative-float-to-`ushort` UB (`src/core/sph_utils.cuh`):**
+  `ParticlePos2CellPos*` and `ParticlePos2CellIdx*` now clamp scaled coordinates into
+  `[0, grid_limit - 1]`, preventing out-of-bounds `d_cell_offset_M[-1]` `atomicAdd` corruption if a
+  particle transiently overshoots a boundary wall.
+- **`ParticleBufferList` raw pointers & `Arrangement::resetNumParticle`:** all 19 pointers in
+  `ParticleBufferList` now default-initialize to `nullptr`; `resetNumParticle()` reallocates all
+  capacity-dependent buffers (`d_sort_pairs_`, `d_index_`, `d_index_alt_`, and any lazily allocated
+  legacy buffers) consistently.
+- **Compiler return-value diagnostic restored (`CMakeLists.txt`, `src/solver/kernel_common.cuh`):**
+  added explicit fallback `return 0;` to `SimDenSharedData128::read32Data` and
+  `SimForSharedData128::read32Data` and removed global
+  `--diag_suppress=implicit_return_from_non_void_function`.
+- **Sparse hybrid cell TRA/SMS split (`src/grid/sph_arrangement.cu`):** when
+  `knCalculateBlockRequirementHybridMode` assigns `1` SMS task (`32` particles) to a sparse cell
+  with `33–36` particles (`(nump_self + 27) >> 5` when the 7-cell neighborhood has `< 60`
+  particles), `knArrangeSmsTasks` routes tail particles (`offset >= 32`) into TRA compaction and
+  clamps `sms_particle_count = min(particle_count, task_count * 32)`, ensuring clean,
+  non-overlapping TRA/SMS coverage.
+- **Memory footprint & `arrangeHybridFrame()` redundancy:** eliminated `CountingSortCUDA_Two9_M`
+  (4 kernels/frame), eliminated `d_cell_nump_M` (40.3 MB VRAM via in-place CUB `ExclusiveSum`),
+  lazily deferred unused legacy `Arrangement` buffers (>51 MB VRAM), omitted headless
+  `final_position`/`color` allocations (78.9 MB VRAM), shared a single GUI `color` buffer (15.8 MB
+  VRAM), and switched `host_buff_` to pageable initialization memory freed immediately after upload
+  (173.5 MB pinned host RAM).
+- **Integration FP64 promotion & reference `e8e65e62` physics parity (`src/solver/integration_kernels.cu`):**
+  replaced double-precision `0.5`/`0.01` literals and `__umul24` in `knIntegrateVelocityE` with
+  pure FP32 arithmetic, and restored `1.0f / sqrtf(limit)` velocity/acceleration damping so
+  multi-frame (`6f`, `50f`, `200f`, `500f`) simulations match reference commit `e8e65e62`.
+- **Runtime asset path resolution, CLI scene selection, and GL cleanup:** added
+  `src/core/runtime_path.h` (prioritizing `<project-root>/assets/` during development), added
+  `--scene <path>` / `-s <path>` and optional JSON physics overrides, freed GL VBOs/textures on
+  shutdown, guarded `height == 0` in `reshape_func`, and fixed BMP `GL_PACK_ALIGNMENT` + 4-byte row
+  padding in `screenshot.cpp`.
+
+## Follow-up fixes
+
+- The shared reference uses a bounded row cursor, including when every clipped Z slice
+  is empty. Paired tasks synchronize across the block and independent tasks within a warp.
+- The pair-once and cooperative force experiments use 64-thread force launches. Pair-once
+  skips neighbors across the full physical cell, including a possible TRA tail.
+- `BlockTask::p_offset` is now 32-bit. The 32-byte descriptor is fully copied for the
+  odd tail. The 16-bit `isSame` field also removes the previously uninitialized padding
+  byte in host diagnostic copies. Storage includes `ceil(capacity/32) + numc` entries
+  plus block and pair padding.
+- Invalid mass, density, spacing, lattice progress, and grid or particle index overflow
+  are checked before particle allocation. The CPU density reference and small GPU cases
+  live in `tests/hybrid_regression.py`.
+
+## Remaining issues in inactive research paths
+
+1. **Broken legacy SMS kernels remain present in `src/solver/`.** `knComputeDensitySMS/SMS64`
    (`src/solver/density_kernels.cu`) and `knComputeForceSMS/SMS64` (`src/solver/force_kernels.cu`)
    have `cell_id` uninitialized and staging calls commented out — launching them is undefined
-   behavior. Marked with `WARNING` comments. Fix properly or delete with their dispatch wrappers.
-2. **Unallocated `ParticleBufferList` fields** (`src/particle/particle_buffer.h`):
+   behavior. They are never called on the live path and are marked with `WARNING` comments.
+2. **Unallocated `ParticleBufferList` PCI-SPH/multiphase pointers** (`src/particle/particle_buffer.h`):
    `predicted_pos`, `correction_pressure_force`, `pressure`, `predicted_density`, `densityError`,
-   `correction_pressure`, `phase`, `vlfrt`, `mixV`, `Vm`, `mixP`, `mixM`, `Mixden` have no
-   allocation anywhere, but dead PCI-SPH/multiphase dispatch paths dereference them. Any revival
-   of those paths null-dereferences. Either allocate in the PCI-SPH path or strip the fields.
-3. **Particle insertion overflows device buffers** if enabled: `hashp`, `d_p_offset_`,
-   `d_p_offset_p` are allocated with `nump_` (not capacity) and `Arrangement::resetNumParticle`
-   grows only `d_hash_`/`d_index_` (`src/grid/sph_arrangement.cu:616,647,649,1478`). The
-   `action1` path also reads `sys_para_.spacing_fluid`, which is commented out of parameter init.
+   `correction_pressure`, `phase`, `vlfrt`, `mixV`, `Vm`, `mixP`, `mixM`, and `Mixden` are
+   initialized to `nullptr` and never allocated. Reviving dead PCI-SPH or multiphase paths requires
+   allocating them first.
+3. **Dead `action1` particle insertion path** (`src/simulation/sph_hybrid_system.cpp`) still
+   references `sys_para_.spacing_fluid`, which remains zero in the active configuration, and
+   has no matching VBO resize. The keyboard toggle never invokes this path.
 4. **PCI-SPH factor** (`src/simulation/pcisph_factor.cpp`) reads uninitialized device memory,
-   does a per-call malloc + cudaMalloc + synchronous full-array D2H + serial host reduction, and
-   calls `exit(0)` on a zero divisor. Dead code; implement or remove.
-5. **Marching cubes** (`src/simulation/sph_marching_cube.cpp`) is O(nump×9³) on CPU per call,
+   performs per-call host/device allocations + synchronous full-array D2H, and calls `exit(0)` on a
+   zero divisor. Dead code; implement properly or remove before calling.
+5. **Marching cubes** (`src/simulation/sph_marching_cube.cpp`) is `O(nump * 9^3)` on CPU per call,
    leaks `density` on early return, has a grid-stride mismatch (`iso_radius/4` for sampling vs
-   `kernel/4` for polygonization), and a `vindex > w*h*d` bound that should be `>=`.
-6. **`judgeTask` odd-count tail** writes a fabricated task at `block_tasks[numb]`
-   (`src/grid/sph_arrangement.cu:937`) — valid only because `d_block_task_` capacity is
-   `numc * 10`. Document or assert the ≤320-particles/cell assumption.
-7. **`gpu_model.cu` hard-coded block counts** (`:244-247`: literal 5,5,7,7) disagree with the
-   statistics JSON if it changes; `recommended_times` is uninitialized for other counts and
-   uploaded to the GPU. The mangled kernel names at `:25-28` must byte-match the JSONs.
-8. **`scan.cu` global state**: float/int scan variants share `g_numEltsAllocated` (double use
-   asserts); `deallocBlockSumsInt` pointer check was fixed, the rest of the legacy prescan is
-   unused on the live path.
+   `kernel/4` for polygonization), and checks `vindex > w*h*d` instead of `>=`.
+6. **`gpu_model.cu` hard-coded block counts** (`literal 5, 5, 7, 7`) must match the statistics JSON
+   files; `recommended_times` entries outside those indices are unused.
+7. **`scan.cu` legacy global state**: float/int scan variants in `src/cuda_prescan/scan.cu` share
+   `g_numEltsAllocated` (mixing both asserts); the entire `cuda_prescan` module is unused on the
+   live path because persistent CUB replaced it.
 
 ## Performance ideas (evaluated, deferred)
 
-- **`inv_density` array**: replace the per-neighbor-pair `1 / neighbor_pos.w` (one MUFU.RCP per
-  pair) with a per-particle reciprocal stored by the density pass. Costs +4 B/pair of L1 traffic;
-  unclear win on a memory-bound kernel. Profile first.
-- **Micro-cell table cost**: the 38 MB memset + 10.08M-int CUB scan per frame could be restricted
-  to the occupied cell window (needs a small reduction for min/max occupied cell). Partial win
-  (~44% of the table for the default scene), medium complexity.
-- **Physical particle reorder** (~380 MB/frame) could in principle be replaced by the
-  already-built index indirection, but the SMS shared-memory staging depends on cell-contiguous
-  layout — architecture-level change.
-- **Device-side grid sizing** (`HYBRID_DEVICE_GRID_SIZING 1`) currently loses ~2% to null-block
-  scheduling. Could be revisited with grid-stride kernels (fixed grid, exact device count) instead
-  of over-provisioned grids.
-- **`float3` → `float4`** for `velocity`/`acceleration`/`final_position` would fix misaligned
-  3-word accesses at +4 B/particle. Touchy change (many load/store sites), modest expected win.
-- **GL state hoisting**: ~20 constant GL state calls per frame in `drawParticles`; per-frame
-  window-title `sprintf`+`glutSetWindowTitle`. Cosmetic CPU cost, no GPU impact.
+- **Active micro-cell windowing**: the 40.3 MB `cudaMemsetAsync` + 10.08M-int in-place CUB
+  `ExclusiveSum` in `sortParticlesMicroGrid()` already runs in `<0.25 ms` on RTX 5090; restricting
+  it to the occupied bounding box could shave a fraction of `arrangeHybridFrame()` (`~0.66 ms`
+  total) at added min/max reduction complexity.
+- **`float3` → `float4`** for `velocity`/`acceleration`/`final_position` would align 12-byte
+  vectors to 16-byte loads/stores at `+4 B/particle` in `integration_kernels.cu` and scatter, with
+  modest whole-frame impact because integration + scatter together are `<5%` of frame time.
+- **Device-side grid sizing via fixed grid-stride loops**: `HYBRID_DEVICE_GRID_SIZING 1` currently
+  over-provisions grids (~2% slower due to null-block scheduling), whereas `0` overlaps the single
+  8-byte pinned `cudaMemcpyAsync` with `judgeTask` and `knBuildHilbertSmsIndices`.
 
-## Cleanup debt (out of scope last pass)
+## Cleanup debt (deliberately retained for historical archive)
 
-- ~40% of the tree is dead code: empty kernels/stubs in `pcisph_kernels.cu`, large parts of
-  `force_kernels.cu`/`integration_kernels.cu`, ~8 dead arrange variants, ~1700 lines of unused
-  shared-data classes in `kernel_common.cuh`, the whole `cuda_prescan` module (CUB replaced it),
-  `initializeScene2`/`addParticle2`/`action1`, marching cubes, unused shaders.
-- `knCalculateBlockRequirementHybridMode` (`src/io/gpu_model.cu:165`) uses `(nump_self + 27) >> 5`
-  in one branch, which under-allocates one SMS task for cells with 33–36 particles (tail particles
-  keep stale density for the frame). Upstream heuristic quirk; changing it alters published
-  behavior.
-- The optional GUI build still uses fixed-function GL; `shaders/particle.vs/.fs` are shipped but
-  never loaded. Headless builds exclude the complete graphics subtree and shader copy step.
+- ~35–40% of the source tree consists of historical research paths: empty stubs in
+  `pcisph_kernels.cu`, unused force/integration variants, legacy `Arrangement` sort routines,
+  legacy shared-data iterators in `kernel_common.cuh`, `src/cuda_prescan/`, `initializeScene2`,
+  `addParticle2`, `action1`, `sph_marching_cube.cpp`, and uncompiled GLSL shaders
+  (`shaders/particle.vs`, `shaders/particle.fs`).

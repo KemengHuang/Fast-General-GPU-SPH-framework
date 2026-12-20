@@ -1,9 +1,11 @@
 #include "core/compile_config.h"
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <string>
 
 #include <cuda_runtime.h>
@@ -25,17 +27,24 @@ struct CliOptions
 CliOptions parseCliOptions(int argc, char **argv)
 {
     CliOptions options;
-    for (int i = 1; i + 1 < argc; ++i)
+    for (int i = 1; i < argc; ++i)
     {
         if (std::strcmp(argv[i], "--headless") == 0 ||
             std::strcmp(argv[i], "--benchmark") == 0)
         {
-            options.benchmark_frames = std::atoi(argv[++i]);
+            if (++i == argc)
+                throw std::invalid_argument("Missing benchmark frame count.");
+            const char *end = argv[i] + std::strlen(argv[i]);
+            const auto result = std::from_chars(argv[i], end, options.benchmark_frames);
+            if (result.ec != std::errc{} || result.ptr != end || options.benchmark_frames <= 0)
+                throw std::invalid_argument("Benchmark frame count must be a positive integer.");
         }
         else if (std::strcmp(argv[i], "--scene") == 0 ||
                  std::strcmp(argv[i], "-s") == 0)
         {
-            options.scene_file = argv[++i];
+            if (++i == argc || !*argv[i])
+                throw std::invalid_argument("Missing scene file path.");
+            options.scene_file = argv[i];
         }
     }
     return options;
@@ -43,11 +52,6 @@ CliOptions parseCliOptions(int argc, char **argv)
 
 int runHeadlessBenchmark(const CliOptions &options)
 {
-    if (options.benchmark_frames <= 0)
-    {
-        std::fprintf(stderr, "Benchmark frame count must be positive.\n");
-        return EXIT_FAILURE;
-    }
     if (!sph::initializeCudaDevice()) return EXIT_FAILURE;
 
     const float3 world_origin = make_float3(-40.0f, -40.0f, -40.0f);

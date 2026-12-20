@@ -111,10 +111,11 @@ different combination. Do not add `--allow-unsupported-compiler` to work around 
 |---|---:|---|
 | `GSPH_HEADLESS` | `OFF` | Exclude OpenGL, GLUT/GLEW, lodepng, shaders, and render sources |
 | `GSPH_USE_REGISTER_SMS` | `ON` | Select the optimized register SMS path; `OFF` builds the shared-memory reference |
-| `GSPH_ENABLE_HISTORICAL_ISSAME` | `ON` | Preserve historical `judgeTask` pairing and GUI task colors |
-| `GSPH_ENABLE_SMS_LOCAL_MERGE` | `ON` | Cooperatively stage `isSame` pairs during density |
-| `GSPH_ENABLE_SMS_LOCAL_MERGE_FORCE` | `OFF` | Experimental paired force staging; slower on RTX 5090 |
+| `GSPH_ENABLE_HISTORICAL_ISSAME` | `ON` | Preserve historical `judgeTask` pairing (`paired_bounds`) and GUI task colors |
+| `GSPH_ENABLE_SMS_LOCAL_MERGE` | `ON` | Allow paired force staging when the experimental force flag is also enabled |
+| `GSPH_ENABLE_SMS_LOCAL_MERGE_FORCE` | `OFF` | Legacy experimental paired force staging flag; slower on RTX 5090 |
 | `GSPH_ENABLE_SAME_CELL_PAIR_FORCE` | `OFF` | Research prototype for pair-once same-cell force; substantially slower |
+| `HYBRID_DEVICE_GRID_SIZING` | `OFF` | Over-provision the physics grids and defer count readback until the benchmark report |
 | `GSPH_ENABLE_IPO` | `ON` | Enable host IPO and CUDA device LTO in optimized configurations |
 
 The default CUDA architecture is `89`. Pass `-DCMAKE_CUDA_ARCHITECTURES=120` for a native RTX
@@ -136,29 +137,35 @@ cmake --build build --config Release   # --config is only needed for multi-confi
 Or open the generated solution/project in your IDE and build the `Release` target. The
 executable is `gsph` (`gsph.exe` on Windows) under `build/` or `build/Release/`, and the
 runtime `assets/` directory is copied next to it automatically. GUI builds also copy `shaders/`;
-headless builds do not compile or copy graphics assets.
+headless builds copy the shared assets directory and omit the shader directory.
 
 ### Run
 
-Launch the simulation from the build output directory (so the bundled assets are found):
+Launch the simulation from the project root or any build directory (`src/core/runtime_path.h`
+resolves relative `assets/...` paths directly against the project root during local development,
+falling back to the current working directory and executable directory for standalone packages):
 
 ```bash
-build/Release/gsph.exe   # Windows / Visual Studio
-# or
-./build/gsph             # single-config generators
+build/local-release/Release/gsph.exe                     # default scene (assets/scene_default.json)
+build/local-release/Release/gsph.exe --scene assets/scene_default1.json
 ```
 
-The default scene (`assets/scene_default.json`) generates ~3.94 million particles. For faster
-iteration during development, create a smaller scene file and change `kDefaultSceneFileName` in
-`src/simulation/sph_hybrid_system.cpp`.
+The default scene (`assets/scene_default.json`) generates ~3.94 million particles. Pass
+`--scene <path>` (or `-s <path>`) to load a custom scene JSON without recompiling; scene JSONs
+also accept optional overrides for `kernel`, `time_step`, `rest_density`, `gas_constant`,
+`viscosity`, and `wall_damping`. Use positive finite values for `mass`, `rest_density`,
+`kernel` and `interval`. The loader reports invalid spacing, empty scenes and grids that
+exceed the coordinate or offset range before allocating particle buffers.
 
 ### Headless benchmark
 
 `GSPH_HEADLESS=ON` produces an executable with no OpenGL imports or render code. It runs 200
-frames by default; override the count with `--benchmark N` or `--headless N`:
+frames by default; override the frame count with `--benchmark N` / `--headless N` and the scene
+with `--scene <path>`:
 
 ```bash
-build-headless/Release/gsph --benchmark 200
+build/local-headless/Release/gsph.exe --benchmark 200
+build/local-headless/Release/gsph.exe --benchmark 200 --scene assets/scene_default1.json
 ```
 
 The normal GUI build also accepts the same benchmark arguments and bypasses window creation at
@@ -166,23 +173,46 @@ runtime, but it remains linked to the graphics libraries. Use the CMake option w
 dependencies must be absent entirely. Headless kernels also omit the render-only color and
 `final_position` updates; GUI builds retain both.
 
-This prints wall-clock FPS, the TRA/SMS split, a state checksum, and per-stage
-timings (grid arrange / density / force). `--headless N` is an alias.
+The frame count includes up to five warm-up frames. Stage averages come from those frames.
+For `--benchmark 200`, FPS covers the remaining 195 frames. For five frames or fewer the
+program reports the mean warm-up kernel time. Exact grid sizing still waits for two counts
+during each frame. The reported TRA/SMS split describes the last frame.
 
-### Optimized SMS path
+The five checksum fields are sums of X, Y, Z, reciprocal density and index-weighted position.
+Density is evaluated before integration. The weighted sum depends on particle order, which
+can vary across runs because of atomic sorting.
 
-- One 32-particle task is assigned to each warp; production blocks contain 64 threads.
+### Optimized SMS & Grid Pipeline
+
+- **Lock-free 256-thread (`8`-warp) SMS CTAs (`GSPH_USE_REGISTER_SMS=ON`, default):** each warp
+  owns one 32-particle task (`8` tasks per block, keeping co-located coarse-cell warps hot in the
+  same SM L1 cache without cross-warp `BAR.SYNC` stalls). The legacy shared-memory reference
+  (`GSPH_USE_REGISTER_SMS=OFF`) retains 64-thread (`2`-task) blocks.
+- **Spatial grouping** starts with a 3D Hilbert path over the 64 micro-cells. On sm_80+
+  each aligned pair of full tasks in the same cell can be split at the median along its
+  longest axis. The split is accepted only when it reduces the combined span of both
+  warp bounding boxes. Only self indices move. The neighbor order and task colors stay
+  unchanged.
+- **Constant-base warp shared neighbor streaming (`SmsWarpSharedNeighborStream`):** each warp
+  filters candidate micro-cells against its tight warp AABB and streams surviving neighbors
+  through warp-private shared tiles (95-slot / 64-batch in density, 79-slot / 48-batch in force)
+  for uniform broadcast consumption.
+- **Streamlined `arrangeHybridFrame()` (`~0.66-0.71 ms` on 3.94M particles):** combines
+  `__match_any_sync` warp-aggregated micro-cell atomics, packed 64-bit `uint2` sort pairs,
+  in-place `cub::DeviceScan::ExclusiveSum` on `d_cell_offset_M`, `.cs` cache-streaming hints in
+  particle scatter (keeping `position_d` L2-resident and omitting scattered `hash_new` writes),
+  fused coarse-cell/task-requirement evaluation, single-pass TRA compaction fused into
+  `knArrangeSmsTasks`, and async D2H event overlap with `judgeTask` and Hilbert index building.
+- **Scene initialization** samples each axis once using the original FP32 increments.
+  A CUDA kernel expands the Cartesian product in Z-fastest order. The default scene uploads
+  474 coordinates (1,896 bytes) to generate 3,944,312 particle records.
+- **Grid scratch reuse** saves 8 bytes per particle (31.55 MB for the default scene).
+  After scatter, the two halves of the sort-pair allocation hold TRA indices and Hilbert
+  SMS indices. The next sort can reuse them after both physics passes have finished.
 - `BlockTask` caches coarse-cell coordinates, cell begin/count, particle offset, and historical
-  paired bounds, avoiding repeated integer division and cell-array loads in the physics kernels.
-- `position_d.w` stores reciprocal density, eliminating a reciprocal from each force-neighbor
-  interaction.
-- Density cooperatively stages eligible historical `isSame` pairs. Force retains independent
-  warp traversal because paired force staging reduced throughput.
-- CUB scans and radix sorts share one persistent device temporary allocation sized at startup.
-  Persistent key/value alternates remove runtime sort allocations; no Thrust headers or calls
-  remain in the source tree.
-- The exact-grid launch path remains the default. The device-sized over-provisioned alternative
-  is available through `HYBRID_DEVICE_GRID_SIZING` in `src/core/sph_utils.cuh`, but measured slower.
+  paired bounds; `position_d.w` stores reciprocal density (`1/rho`).
+- CUB scans and radix sorts share one persistent device temporary allocation sized at startup; no
+  Thrust headers or calls remain in the source tree.
 
 The optimized register SMS path is enabled by default. Configure an equivalent legacy shared
 path build for A/B testing with:
@@ -193,17 +223,18 @@ cmake -S . -B build-shared -DGSPH_USE_REGISTER_SMS=OFF
 
 The register build uses the project's historical `judgeTask` policy. Each globally aligned SMS
 task pair `(0,1), (2,3), ...` gets `isSame=1` exactly when both tasks have the same coarse
-`cellid`; `judgeTask` stores the historical combined bounds in the first descriptor's packed
-padding and handles an odd tail task. The original per-task bounds remain hot for independent
-register traversal, and there is no additional search-volume heuristic.
+`cellid`. The first descriptor stores the combined bounds, and an odd tail gets one
+inactive partner. The default kernels use the actual warp AABB for traversal and keep
+the historical classification for colors and diagnostics.
 
-Density uses cooperative staging for `isSame` pairs by default. Force keeps the original task
-bounds and stays on the faster independent register iterator. The controls are:
+The 64-thread shared-memory reference uses `SharedSmsNeighbors` for density and force.
+The two experimental force modes also use 64-thread force blocks, with density retaining
+its own launch size. Both experiments are off by default.
+
+These optional flags select the experimental variants.
 
 ```bash
--DGSPH_ENABLE_HISTORICAL_ISSAME=OFF       # disable classification and task coloring
--DGSPH_ENABLE_SMS_LOCAL_MERGE=OFF         # keep isSame/colors, disable density staging
--DGSPH_ENABLE_SMS_LOCAL_MERGE_FORCE=ON    # experimental force staging (slower on RTX 5090)
+-DGSPH_ENABLE_HISTORICAL_ISSAME=OFF       # disable judgeTask classification and cyan/yellow split
 -DGSPH_ENABLE_SAME_CELL_PAIR_FORCE=ON     # pair-once research prototype (substantially slower)
 ```
 
@@ -242,23 +273,37 @@ yellow, and TRA particles remain magenta.
 ├── agent_docs/      code analysis, optimization reports, known issues (dev notes)
 ├── data/            placeholder for runtime output
 ├── CMakeLists.txt
+├── CMakePresets.json
 └── README.md
 ```
 
 ## Performance
 
-Reference headless Release results for `assets/scene_default.json` (~4M particles):
+The latest SMS traversal and grouping pass reduced mean frame time on the RTX 5090
+from **16.54 to 15.69 ms** on the default scene and **54.44 to 52.12 ms** on the
+denser scene. This compares the previous working build with the new one using four
+interleaved headless runs per configuration. See the [measurement details](agent_docs/optimization_report.md#sms-grouping-and-neighbor-traversal-experiments-2026-12-20).
 
-| GPU / CUDA | Variant | Mean frame | FPS |
-|---|---|---:|---:|
-| RTX 4090 / CUDA 12.4 / `sm_89` | Historical optimized register build | ~28.6 ms | ~35.0 |
-| RTX 5090 / CUDA 13.2 / `sm_120` | Shared-memory reference | 22.901 ms | 43.67 |
-| RTX 5090 / CUDA 13.2 / `sm_120` | Register path (default) | **21.833 ms** | **45.80** |
+In the final interleaved RTX 5090 headless comparison against `c6c0afb`, the default scene
+averaged **16.72 → 16.33 ms/frame** (200 frames) and the denser scene averaged
+**55.54 → 53.64 ms/frame** (50 frames). Each mean covers four runs. The
+[optimization report](agent_docs/optimization_report.md) gives the setup and variation.
 
-The RTX 5090 values are the means of two interleaved 1000-frame runs per variant. The register
-path delivered 4.89% higher throughput (4.66% lower frame time). Replacing the remaining Thrust
-code with persistent CUB storage measured 22.792 ms versus 22.835 ms before the change in a
-separate interleaved 750-frame A/B, effectively no online regression.
+Reference Release results at `c6c0afb` for `assets/scene_default.json` (3,944,312 particles, verified
+numerical parity with commit `e8e65e62`):
+
+| GPU / CUDA | Variant | 50f Mean / FPS | 200f Mean / FPS | 500f Mean / FPS |
+|---|---|---:|---:|---:|
+| RTX 4090 / CUDA 12.4 / `sm_89` | Historical register baseline | — | ~28.6 ms / ~35.0 | — |
+| RTX 5090 / CUDA 13.2 / `sm_120` | Original commit `e8e65e62` | 22.85 ms / 43.76 | 25.51 ms / 39.20 | 24.63 ms / 40.59 |
+| RTX 5090 / CUDA 13.2 / `sm_120` | Shared-memory reference (`local-shared`) | 21.22 ms / 47.13 | 23.85 ms / 41.93 | 22.91 ms / 43.65 |
+| RTX 5090 / CUDA 13.2 / `sm_120` | **Optimized register SMS (`local-headless`)** | **14.26 ms / 70.14** | **16.65 ms / 60.05** | **16.72 ms / 59.80** |
+| RTX 5090 / CUDA 13.2 / `sm_120` | **Optimized register GUI (`local-release --benchmark`)** | — | **16.67 ms / 59.97** | — |
+
+On RTX 5090 (`sm_120`), the optimized register SMS + grid pipeline achieves **1.47x–1.71x**
+whole-frame speedup over commit `e8e65e62` (**1.37x–1.58x** over the updated `local-shared`
+shared-memory reference), with `arrangeHybridFrame()` reduced from `0.98 ms` to `0.66–0.71 ms`
+(~32% faster).
 
 Performance varies with driver state, clocks, scene evolution, and background GPU load. Use
 interleaved runs and compare means rather than selecting a single best result. See
@@ -266,20 +311,30 @@ interleaved runs and compare means rather than selecting a single best result. S
 
 ## Validation
 
-The current source has been verified with:
+With a CUDA GPU and Python 3.8+ available at configure time, run the small regression suite
+after a Release build. It checks scheduling and compares the first frame against an independent
+all-pairs density calculation. Python is optional for building and running the solver.
 
-- Register headless Release (`GSPH_USE_REGISTER_SMS=ON`)
-- Shared-memory headless Release (`GSPH_USE_REGISTER_SMS=OFF`)
-- GUI Release with CUDA-OpenGL interop
-- Compute Sanitizer `memcheck` and `synccheck` on both register and shared builds: 0 errors
-- `cuobjdump -res-usage` on native `sm_120`: density 39/38 registers, force 67 registers, no
-  stack/local spills
+```powershell
+ctest --test-dir build/local-headless -C Release --output-on-failure
+ctest --test-dir build/local-shared -C Release --output-on-failure
+```
+
+The original `c6c0afb` measurements above used the following checks.
+
+- Register headless Release (`local-headless`, `GSPH_USE_REGISTER_SMS=ON`)
+- Shared-memory headless Release (`local-shared`, `GSPH_USE_REGISTER_SMS=OFF`)
+- GUI Release with CUDA-OpenGL interop (`local-release`)
+- Multi-frame numerical parity (`6`, `50`, `200`, `500` frames) against commit `e8e65e62`
+- Compute Sanitizer `memcheck` and `synccheck`: 0 errors
+- `cuobjdump -res-usage` at `c6c0afb` on native `sm_120`: density 39 registers (40 GUI) / 13,760 B shared,
+  force 61 registers / 21,824 B shared, no stack/local spills
 
 Example sanitizer invocation:
 
 ```bash
-compute-sanitizer --tool memcheck build-headless/Release/gsph.exe --benchmark 6
-compute-sanitizer --tool synccheck build-headless/Release/gsph.exe --benchmark 6
+compute-sanitizer --tool memcheck build/local-headless/Release/gsph.exe --benchmark 6
+compute-sanitizer --tool synccheck build/local-headless/Release/gsph.exe --benchmark 6
 ```
 
 ## License

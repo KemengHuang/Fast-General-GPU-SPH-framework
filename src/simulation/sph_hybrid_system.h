@@ -61,7 +61,7 @@ public:
                  const std::string &scene_file = kDefaultSceneFileName);
     ~HybridSystem();
 
-    void tick();
+    void tick(bool single_step = false);
     void runBenchmark(int frames);
     void setPause();
     bool isRunning();
@@ -77,11 +77,10 @@ public:
     int loop = 0;
 
 private:
-    void initializeScene(const std::string &file_name, Scene scene);
+    void initializeScene(const std::string &file_name, const Scene &scene);
     void initializeScene2(const std::string &file_name);
     void resetBuffer(uint nump);
     void addParticle2(float3 position, float3 velocity, condition phase, float temperature);
-    void addParticle(float3 position, float3 velocity = make_float3(0.0f, 0.0f, 0.0f), int color_type = 1);
 
     void createPersistentCudaResources();
     void destroyPersistentCudaResources();
@@ -103,8 +102,7 @@ private:
     ParticleBufferObject device_buff_temp_;
 
     SystemParameter sys_para_{};
-    Arrangement *arrangement_ = nullptr;
-    float particle_interval = 0.5f;
+    std::unique_ptr<Arrangement> arrangement_;
 #if !GSPH_HEADLESS
     HighResolutionTimerForWin frame_timer_;
 #endif
