@@ -11,10 +11,6 @@
 
 namespace sph {
 
-extern cudaStream_t sms_stream;
-extern cudaEvent_t sms_density_event;
-extern cudaEvent_t sms_force_event;
-
 void transSysParaToDevice(const SystemParameter *host_para);
 void initializeKernel();
 void releaseKernel();

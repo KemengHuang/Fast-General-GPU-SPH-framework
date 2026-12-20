@@ -30,6 +30,14 @@ GLUT/GLEW rendering, and JSON-based scene configuration.
 
 ## Build Environment
 
+- **Recommended local workflow after the 2026-10-26 VS2026 upgrade:**
+  `cmake --preset local-release` followed by `cmake --build --preset local-release`.
+  `local-headless` and `local-shared` select the two benchmark builds. These ignored user
+  presets specify CUDA/vcpkg paths and architecture `120`; the shared `vs2022-*` presets select
+  VS2022/v143 and read `CUDA_PATH`/`VCPKG_ROOT`. They use isolated `build/<preset-name>` folders.
+  VS2026/MSVC 14.52 made CUDA 13.2's compiler probe crash; do not reuse the old VS2026 cache or
+  add `--allow-unsupported-compiler`. An explicit CUDA toolset directory loads the integration
+  files from the toolkit itself, without copying them into the VS2022 installation.
 - **OS:** Windows 10/11
 - **IDE:** Visual Studio 2022 Community
 - **CUDA:** 12.x (tested with 12.4.131)

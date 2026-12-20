@@ -55,6 +55,9 @@ if(GSPH_HEADLESS)
 else()
     target_compile_definitions(gsph PRIVATE GSPH_HEADLESS=0)
 endif()
+target_compile_definitions(gsph PRIVATE
+    GSPH_PROJECT_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
 
 option(GSPH_USE_REGISTER_SMS
     "Use register-resident iterator state for the SMS density/force path" ON)
@@ -154,7 +157,7 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:CUDA>:
             -Xcompiler="/Zc:preprocessor"
             -DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING
-            -Xcudafe "--display_error_number --diag_suppress=implicit_return_from_non_void_function --diag_suppress=2642"
+            -Xcudafe "--display_error_number --diag_suppress=2642"
         >
     )
 endif()
@@ -166,7 +169,7 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${gsph_SOURCES})
 # Visual Studio convenience
 # ------------------------------------------------------------------
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT gsph)
-set_property(TARGET gsph PROPERTY VS_DEBUGGER_WORKING_DIRECTORY "$(OutDir)")
+set_property(TARGET gsph PROPERTY VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Copy runtime assets next to the executable so F5 / double-click work.
 # Assets are copied into an assets/ subfolder so the hard-coded paths in the source work.

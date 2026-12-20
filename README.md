@@ -19,9 +19,9 @@ Source code contributors: [Kemeng Huang](https://kemenghuang.github.io), Jiming 
 
 ### Requirements
 
-- CMake >= 3.18
+- CMake >= 3.18 (>= 3.21 for the included presets)
 - CUDA Toolkit 12.x or 13.x (tested with CUDA 12.4 and 13.2)
-- A C++17 toolchain (tested with Visual Studio 2022/2026 on Windows)
+- A C++17 toolchain; Visual Studio 2022 with the v143 C++ tools is the recommended Windows setup
 - jsoncpp; GUI builds additionally require GLEW and FreeGLUT. For example, via
   [vcpkg](https://vcpkg.io) (pick the triplet matching your platform):
   ```bash
@@ -35,6 +35,43 @@ render sources, shaders, and lodepng are not included in that build.
 and parts of the host code require platform adaptation before building on Linux or macOS.
 
 ### Configure
+
+The Windows presets explicitly select VS2022/v143 and the CUDA toolkit directory. This also
+works when the toolkit's MSBuild integration has not been installed into VS2022. Set the two
+installation paths in PowerShell, then configure and build:
+
+```powershell
+$env:CUDA_PATH = "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2"
+$env:VCPKG_ROOT = "D:/VCPKG/vcpkg"
+cmake --preset vs2022-release
+cmake --build --preset vs2022-release
+```
+
+Use `vs2022-headless` for the register benchmark or `vs2022-shared` for the headless
+shared-memory reference. Each preset has its own directory under `build/`, so it does not reuse
+an older VS2026 cache. Override the default architecture for RTX 5090 during configuration:
+
+```powershell
+cmake --preset vs2022-headless -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build --preset vs2022-headless
+```
+
+Machine-specific paths and architecture overrides can be stored in `CMakeUserPresets.json`,
+which is ignored by Git. The local workstation presets are `local-release`, `local-headless`,
+and `local-shared`; configure and build them with the matching `--preset` name.
+
+Executable paths are `build/<preset-name>/Release/gsph.exe`. For example:
+
+```powershell
+Push-Location build/vs2022-headless/Release
+./gsph.exe --benchmark 6
+Pop-Location
+```
+
+Manual configuration remains available. For Visual Studio without global CUDA integration,
+append `"-Tv143,host=x64,cuda=$env:CUDA_PATH"` to the configure command in PowerShell. Run
+single-config generators from a Visual Studio 2022 Developer Command Prompt so they use the
+v143 compiler:
 
 Standard single-config generators (Ninja, Makefiles):
 
@@ -60,6 +97,13 @@ If the dependencies are not on the default search path, point CMake at vcpkg:
 ```bash
 cmake -S . -B build ... -DCMAKE_TOOLCHAIN_FILE=<vcpkg-root>/scripts/buildsystems/vcpkg.cmake
 ```
+
+If an upgraded VS2026 installation fails before compiler detection, use the VS2022 presets
+above. The 2026-10-26 workstation upgrade left an unregistered VS2026 instance and MSVC 14.52;
+CUDA 13.2's `cudafe++` crashed while compiling CMake's minimal compiler probe with that host
+compiler. VS2022/MSVC 14.44 and an explicit CUDA directory provide the verified configuration.
+An existing build directory cannot switch generators or toolsets; use a fresh directory for a
+different combination. Do not add `--allow-unsupported-compiler` to work around this crash.
 
 ### CMake options
 

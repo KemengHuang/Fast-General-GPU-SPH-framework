@@ -7,6 +7,7 @@
 //
 
 #include "io/gpu_model_reader.h"
+#include "core/runtime_path.h"
 #include <fstream>
 #include <iostream>
 #include "json/json.h"
@@ -17,10 +18,11 @@ namespace gpu_model
 
 unsigned int readPTXStatisticsFromFile(PTXBlockStatistic *&output, const std::string &func_name, const std::string &file_name)
 {
-    std::ifstream input(file_name, std::ios::binary);
+    const std::string resolved_path = sph::resolveRuntimePath(file_name);
+    std::ifstream input(resolved_path, std::ios::binary);
     if (!input.is_open())
     {
-        std::cout << "can not open " << file_name << std::endl;
+        std::cout << "can not open " << resolved_path << std::endl;
         return 0;
     }
 
@@ -105,10 +107,11 @@ unsigned int readPTXStatisticsFromFile(PTXBlockStatistic *&output, const std::st
 
 void readInstructionLatencyFromFile(InstructionInfo &inst_info, const std::string &file_name)
 {
-    std::ifstream input(file_name, std::ios::binary);
+    const std::string resolved_path = sph::resolveRuntimePath(file_name);
+    std::ifstream input(resolved_path, std::ios::binary);
     if (!input.is_open())
     {
-        std::cout << "can not open " << file_name << std::endl;
+        std::cout << "can not open " << resolved_path << std::endl;
         return;
     }
 

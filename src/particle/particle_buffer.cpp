@@ -71,7 +71,7 @@ ParticleBufferObject::~ParticleBufferObject()
 
 void ParticleBufferObject::allocate(unsigned int nump, BufferType type)
 {
-    if (kBuffTypeNone != type_) return;
+    if (kBuffTypeNone != type_ || nump == 0) return;
 
     capacity_ = nump;
     type_ = type;
@@ -82,61 +82,34 @@ void ParticleBufferObject::allocate(unsigned int nump, BufferType type)
         CUDA_SAFE_CALL(cudaMalloc(&buff_list_.velocity, nump * sizeof(float3)));
         CUDA_SAFE_CALL(cudaMalloc(&buff_list_.acceleration, nump * sizeof(float3)));
         CUDA_SAFE_CALL(cudaMalloc(&buff_list_.evaluated_velocity, nump * sizeof(float4)));
+#if !GSPH_HEADLESS
         CUDA_SAFE_CALL(cudaMalloc(&buff_list_.final_position, nump * sizeof(float3)));
-  //      CUDA_SAFE_CALL(cudaMalloc(&buff_list_.density, nump * sizeof(float)));
- //       CUDA_SAFE_CALL(cudaMalloc(&buff_list_.pressure, nump * sizeof(float)));
-        //CUDA_SAFE_CALL(cudaMalloc(&buff_list_.surface_normal_vector, nump * sizeof(float)));
-		CUDA_SAFE_CALL(cudaMalloc(&buff_list_.color, nump * sizeof(unsigned int)));
-        //CUDA_SAFE_CALL(cudaMalloc(&buff_list_.particle_type, nump * sizeof(unsigned int)));
-		
-	
-
-//		CUDA_SAFE_CALL(cudaMalloc(&buff_list_.phase, nump * sizeof(condition)));
-
-
-
+        CUDA_SAFE_CALL(cudaMalloc(&buff_list_.color, nump * sizeof(unsigned int)));
+#endif
     }
     if (kBuffTypeHostPinned == type)
     {
         CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.position_d, nump * sizeof(float4)));
         CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.velocity, nump * sizeof(float3)));
-//        CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.acceleration, nump * sizeof(float3)));
-//        CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.evaluated_velocity, nump * sizeof(float3)));
+#if !GSPH_HEADLESS
         CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.final_position, nump * sizeof(float3)));
-//        CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.density, nump * sizeof(float)));
-//        CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.pressure, nump * sizeof(float)));
-        //CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.surface_normal_vector, nump * sizeof(float)));
         CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.color, nump * sizeof(unsigned int)));
-        //CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.particle_type, nump * sizeof(unsigned int)));
-
-	
-
-	//	CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.phase, nump * sizeof(condition)));
-
-
-
-
+#endif
     }
     if (kBuffTypeHostPageable == type)
     {
         buff_list_.position_d = new float4[nump];
         buff_list_.velocity = new float3[nump];
-        buff_list_.acceleration = new float3[nump];
-        buff_list_.evaluated_velocity = new float4[nump];
+#if !GSPH_HEADLESS
         buff_list_.final_position = new float3[nump];
-//        buff_list_.density = new float[nump];
- //       buff_list_.pressure = new float[nump];
-        //buff_list_.surface_normal_vector = new float[nump];
         buff_list_.color = new unsigned int[nump];
-        //buff_list_.particle_type = new unsigned int[nump];
-
-	
+#endif
     }
 }
 
 void ParticleBufferObject::allocateSubBuffer(const ParticleBufferObject* base_buffer)
 {
-    if (kBuffTypeNone != type_) return;
+    if (kBuffTypeNone != type_ || !base_buffer) return;
 
     capacity_ = base_buffer->capacity_;
     type_ = base_buffer->type_;
@@ -147,153 +120,89 @@ void ParticleBufferObject::allocateSubBuffer(const ParticleBufferObject* base_bu
         CUDA_SAFE_CALL(cudaMalloc(&buff_list_.position_d, capacity_ * sizeof(float4)));
         CUDA_SAFE_CALL(cudaMalloc(&buff_list_.velocity, capacity_ * sizeof(float3)));
         CUDA_SAFE_CALL(cudaMalloc(&buff_list_.evaluated_velocity, capacity_ * sizeof(float4)));
-        //CUDA_SAFE_CALL(cudaMalloc(&buff_list_.particle_type, capacity_ * sizeof(unsigned int)));
-		CUDA_SAFE_CALL(cudaMalloc(&buff_list_.color, capacity_ * sizeof(unsigned int)));
 
-		//sf add
-//		CUDA_SAFE_CALL(cudaMalloc(&buff_list_.phase, capacity_ * sizeof(condition)));
-
+        // Shared single-instance fields (not carried across the physical counting sort).
         buff_list_.acceleration = base_buffer->buff_list_.acceleration;
- //       buff_list_.density = base_buffer->buff_list_.density;
- //       buff_list_.pressure = base_buffer->buff_list_.pressure;
-        //buff_list_.surface_normal_vector = base_buffer->buff_list_.surface_normal_vector;
         buff_list_.final_position = base_buffer->buff_list_.final_position;
-		
-	
+        buff_list_.color = base_buffer->buff_list_.color;
     }
     if (kBuffTypeHostPinned == type_)
     {
         CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.position_d, capacity_ * sizeof(float4)));
         CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.velocity, capacity_ * sizeof(float3)));
-//        CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.evaluated_velocity, capacity_ * sizeof(float3)));
-        CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.color, capacity_ * sizeof(unsigned int)));
-        //CUDA_SAFE_CALL(cudaMallocHost(&buff_list_.particle_type, capacity_ * sizeof(unsigned int)));
-
-	
-
-//        buff_list_.acceleration = base_buffer->buff_list_.acceleration;
         buff_list_.final_position = base_buffer->buff_list_.final_position;
-//        buff_list_.density = base_buffer->buff_list_.density;
-//        buff_list_.pressure = base_buffer->buff_list_.pressure;
-        //buff_list_.surface_normal_vector = base_buffer->buff_list_.surface_normal_vector;
-
-	
+        buff_list_.color = base_buffer->buff_list_.color;
     }
     if (kBuffTypeHostPageable == type_)
     {
         buff_list_.position_d = new float4[capacity_];
         buff_list_.velocity = new float3[capacity_];
-        buff_list_.evaluated_velocity = new float4[capacity_];
-        buff_list_.color = new unsigned int[capacity_];
-        //buff_list_.particle_type = new unsigned int[capacity_];
-
-	
-
         buff_list_.acceleration = base_buffer->buff_list_.acceleration;
         buff_list_.final_position = base_buffer->buff_list_.final_position;
-//        buff_list_.density = base_buffer->buff_list_.density;
-//        buff_list_.pressure = base_buffer->buff_list_.pressure;
-        //buff_list_.surface_normal_vector = base_buffer->buff_list_.surface_normal_vector;
-
-	
+        buff_list_.color = base_buffer->buff_list_.color;
     }
 }
 
 void ParticleBufferObject::reallocate(unsigned int new_nump)
 {
-    if (new_nump <= capacity_) return;
+    if (new_nump <= capacity_ || kBuffTypeNone == type_) return;
 
     if (kBuffTypeDevice == type_)
     {
         reallocDeviceBuffer(buff_list_.position_d, capacity_, new_nump);
         reallocDeviceBuffer(buff_list_.velocity, capacity_, new_nump);
         reallocDeviceBuffer(buff_list_.evaluated_velocity, capacity_, new_nump);
-        //reallocDeviceBuffer(buff_list_.particle_type, capacity_, new_nump);
-        reallocDeviceBuffer(buff_list_.color, capacity_, new_nump);
 
-	
         if (base_buffer_)
         {
             buff_list_.acceleration = base_buffer_->buff_list_.acceleration;
-  //          buff_list_.density = base_buffer_->buff_list_.density;
-  //          buff_list_.pressure = base_buffer_->buff_list_.pressure;
-            //buff_list_.surface_normal_vector = base_buffer_->buff_list_.surface_normal_vector;
             buff_list_.final_position = base_buffer_->buff_list_.final_position;
-
-		
+            buff_list_.color = base_buffer_->buff_list_.color;
         }
         else
         {
             reallocDeviceBuffer(buff_list_.acceleration, capacity_, new_nump);
- //           reallocDeviceBuffer(buff_list_.density, capacity_, new_nump);
-  //          reallocDeviceBuffer(buff_list_.pressure, capacity_, new_nump);
-            //reallocDeviceBuffer(buff_list_.surface_normal_vector, capacity_, new_nump);
+#if !GSPH_HEADLESS
             reallocDeviceBuffer(buff_list_.final_position, capacity_, new_nump);
-
-		
+            reallocDeviceBuffer(buff_list_.color, capacity_, new_nump);
+#endif
         }
     }
     if (kBuffTypeHostPinned == type_)
     {
         reallocHostPinnedBuffer(buff_list_.position_d, capacity_, new_nump);
         reallocHostPinnedBuffer(buff_list_.velocity, capacity_, new_nump);
-//        reallocHostPinnedBuffer(buff_list_.evaluated_velocity, capacity_, new_nump);
-        reallocHostPinnedBuffer(buff_list_.color, capacity_, new_nump);
-        //reallocHostPinnedBuffer(buff_list_.particle_type, capacity_, new_nump);
-
-		
 
         if (base_buffer_)
         {
-//            buff_list_.acceleration = base_buffer_->buff_list_.acceleration;
             buff_list_.final_position = base_buffer_->buff_list_.final_position;
-//            buff_list_.density = base_buffer_->buff_list_.density;
-//            buff_list_.pressure = base_buffer_->buff_list_.pressure;
-            //buff_list_.surface_normal_vector = base_buffer_->buff_list_.surface_normal_vector;
-
-			
+            buff_list_.color = base_buffer_->buff_list_.color;
         }
         else
         {
-//            reallocHostPinnedBuffer(buff_list_.acceleration, capacity_, new_nump);
+#if !GSPH_HEADLESS
             reallocHostPinnedBuffer(buff_list_.final_position, capacity_, new_nump);
-//            reallocHostPinnedBuffer(buff_list_.density, capacity_, new_nump);
-//            reallocHostPinnedBuffer(buff_list_.pressure, capacity_, new_nump);
-            //reallocHostPinnedBuffer(buff_list_.surface_normal_vector, capacity_, new_nump);
-
-		
+            reallocHostPinnedBuffer(buff_list_.color, capacity_, new_nump);
+#endif
         }
     }
     if (kBuffTypeHostPageable == type_)
     {
         reallocHostPageableBuffer(buff_list_.position_d, capacity_, new_nump);
         reallocHostPageableBuffer(buff_list_.velocity, capacity_, new_nump);
-        reallocHostPageableBuffer(buff_list_.evaluated_velocity, capacity_, new_nump);
-        reallocHostPageableBuffer(buff_list_.color, capacity_, new_nump);
-        //reallocHostPageableBuffer(buff_list_.particle_type, capacity_, new_nump);
-
-	
 
         if (base_buffer_)
         {
             buff_list_.acceleration = base_buffer_->buff_list_.acceleration;
             buff_list_.final_position = base_buffer_->buff_list_.final_position;
- //           buff_list_.density = base_buffer_->buff_list_.density;
- //           buff_list_.pressure = base_buffer_->buff_list_.pressure;
-            //buff_list_.surface_normal_vector = base_buffer_->buff_list_.surface_normal_vector;
-
-		
+            buff_list_.color = base_buffer_->buff_list_.color;
         }
         else
         {
-            reallocHostPageableBuffer(buff_list_.acceleration, capacity_, new_nump);
+#if !GSPH_HEADLESS
             reallocHostPageableBuffer(buff_list_.final_position, capacity_, new_nump);
- //           reallocHostPageableBuffer(buff_list_.density, capacity_, new_nump);
-  //          reallocHostPageableBuffer(buff_list_.pressure, capacity_, new_nump);
-            //reallocHostPageableBuffer(buff_list_.surface_normal_vector, capacity_, new_nump);
-
-		
-
+            reallocHostPageableBuffer(buff_list_.color, capacity_, new_nump);
+#endif
         }
     }
 
@@ -304,63 +213,43 @@ void ParticleBufferObject::free()
 {
     if (kBuffTypeDevice == type_)
     {
-        CUDA_SAFE_CALL(cudaFree(buff_list_.position_d));
-        CUDA_SAFE_CALL(cudaFree(buff_list_.velocity));
-        CUDA_SAFE_CALL(cudaFree(buff_list_.evaluated_velocity));
-        //CUDA_SAFE_CALL(cudaFree(buff_list_.particle_type));
-        CUDA_SAFE_CALL(cudaFree(buff_list_.color));
+        if (buff_list_.position_d) CUDA_SAFE_CALL(cudaFree(buff_list_.position_d));
+        if (buff_list_.velocity) CUDA_SAFE_CALL(cudaFree(buff_list_.velocity));
+        if (buff_list_.evaluated_velocity) CUDA_SAFE_CALL(cudaFree(buff_list_.evaluated_velocity));
 
         if (!base_buffer_)
         {
-            CUDA_SAFE_CALL(cudaFree(buff_list_.acceleration));
- //           CUDA_SAFE_CALL(cudaFree(buff_list_.density));
-    //        CUDA_SAFE_CALL(cudaFree(buff_list_.pressure));
-            //CUDA_SAFE_CALL(cudaFree(buff_list_.surface_normal_vector));
-            CUDA_SAFE_CALL(cudaFree(buff_list_.final_position));
-
-		
+            if (buff_list_.acceleration) CUDA_SAFE_CALL(cudaFree(buff_list_.acceleration));
+            if (buff_list_.final_position) CUDA_SAFE_CALL(cudaFree(buff_list_.final_position));
+            if (buff_list_.color) CUDA_SAFE_CALL(cudaFree(buff_list_.color));
         }
     }
     if (kBuffTypeHostPageable == type_)
     {
-        delete[]buff_list_.position_d;
-        delete[]buff_list_.velocity;
-        delete[]buff_list_.evaluated_velocity;
-        delete[]buff_list_.color;
-        //delete[]buff_list_.particle_type;
-
-	
+        delete[] buff_list_.position_d;
+        delete[] buff_list_.velocity;
+        delete[] buff_list_.evaluated_velocity;
 
         if (!base_buffer_)
         {
-            delete[]buff_list_.acceleration;
-            delete[]buff_list_.final_position;
-  //          delete[]buff_list_.density;
-  //          delete[]buff_list_.pressure;
-            //delete[]buff_list_.surface_normal_vector;
-
-		
+            delete[] buff_list_.acceleration;
+            delete[] buff_list_.final_position;
+            delete[] buff_list_.color;
         }
     }
     if (kBuffTypeHostPinned == type_)
     {
-        CUDA_SAFE_CALL(cudaFreeHost(buff_list_.position_d));
-        CUDA_SAFE_CALL(cudaFreeHost(buff_list_.velocity));
-//        CUDA_SAFE_CALL(cudaFreeHost(buff_list_.evaluated_velocity));
-        CUDA_SAFE_CALL(cudaFreeHost(buff_list_.color));
-        //CUDA_SAFE_CALL(cudaFreeHost(buff_list_.particle_type));
+        if (buff_list_.position_d) CUDA_SAFE_CALL(cudaFreeHost(buff_list_.position_d));
+        if (buff_list_.velocity) CUDA_SAFE_CALL(cudaFreeHost(buff_list_.velocity));
 
         if (!base_buffer_)
         {
-//            CUDA_SAFE_CALL(cudaFreeHost(buff_list_.acceleration));
-            CUDA_SAFE_CALL(cudaFreeHost(buff_list_.final_position));
-//            CUDA_SAFE_CALL(cudaFreeHost(buff_list_.density));
-//            CUDA_SAFE_CALL(cudaFreeHost(buff_list_.pressure));
-            //CUDA_SAFE_CALL(cudaFreeHost(buff_list_.surface_normal_vector));
-
+            if (buff_list_.final_position) CUDA_SAFE_CALL(cudaFreeHost(buff_list_.final_position));
+            if (buff_list_.color) CUDA_SAFE_CALL(cudaFreeHost(buff_list_.color));
         }
     }
 
+    buff_list_ = ParticleBufferList{};
     type_ = kBuffTypeNone;
     capacity_ = 0U;
     base_buffer_ = nullptr;
@@ -368,16 +257,17 @@ void ParticleBufferObject::free()
 
 void ParticleBufferObject::transfer(ParticleBufferObject &dst_buff_obj, unsigned int offset, unsigned int nump, cudaMemcpyKind kind)
 {
+    if (nump == 0) return;
     CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.position_d + offset, buff_list_.position_d + offset, nump * sizeof(float4), kind));
     CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.velocity + offset, buff_list_.velocity + offset, nump * sizeof(float3), kind));
-//    CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.acceleration + offset, buff_list_.acceleration + offset, nump * sizeof(float3), kind));
-//    CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.evaluated_velocity + offset, buff_list_.evaluated_velocity + offset, nump * sizeof(float3), kind));
-    CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.final_position + offset, buff_list_.final_position + offset, nump * sizeof(float3), kind));
-//    CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.density + offset, buff_list_.density + offset, nump * sizeof(float), kind));
-//    CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.pressure + offset, buff_list_.pressure + offset, nump * sizeof(float), kind));
-    //CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.surface_normal_vector + offset, buff_list_.surface_normal_vector + offset, nump * sizeof(float), kind));
-    CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.color + offset, buff_list_.color + offset, nump * sizeof(unsigned int), kind));
-    //CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.particle_type + offset, buff_list_.particle_type + offset, nump * sizeof(unsigned int), kind));
+    if (buff_list_.final_position && dst_buff_obj.buff_list_.final_position)
+    {
+        CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.final_position + offset, buff_list_.final_position + offset, nump * sizeof(float3), kind));
+    }
+    if (buff_list_.color && dst_buff_obj.buff_list_.color)
+    {
+        CUDA_SAFE_CALL(cudaMemcpy(dst_buff_obj.buff_list_.color + offset, buff_list_.color + offset, nump * sizeof(unsigned int), kind));
+    }
 }
 
 void ParticleBufferObject::swapObj(ParticleBufferObject &obj)
@@ -385,7 +275,6 @@ void ParticleBufferObject::swapObj(ParticleBufferObject &obj)
     swap(this->buff_list_, obj.buff_list_);
     swap(this->type_, obj.type_);
     swap(this->capacity_, obj.capacity_);
-    //swap(this->base_buffer_, obj.base_buffer_);
 }
 
 }

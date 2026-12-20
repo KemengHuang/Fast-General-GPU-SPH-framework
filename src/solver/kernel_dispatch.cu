@@ -189,14 +189,15 @@ HybridLaunchConfig makeHybridLaunchConfig(int tra_particle_count,
                                            int sms_task_bound)
 {
     const int tra_block_count = ceil_int(
-        tra_particle_count, kSmsBlockThreads);
+        tra_particle_count, kHybridBlockThreads);
 #if HYBRID_DEVICE_GRID_SIZING
     (void)sms_task_count;
     return {tra_block_count + ceil_int(
-                sms_task_bound, kSmsTasksPerBlock), false};
+                sms_task_bound, kHybridSmsTasksPerBlock), false};
 #else
     (void)sms_task_bound;
-    return {tra_block_count + ceil_int(sms_task_count, kSmsTasksPerBlock),
+    return {tra_block_count + ceil_int(
+                sms_task_count, kHybridSmsTasksPerBlock),
             tra_particle_count == 0};
 #endif
 }
@@ -208,7 +209,7 @@ void computeDensityHybrid(
     ParticleBufferList buffers, int *compact_indices, int *cell_offsets,
     int *cell_particle_counts, const BlockTask *block_tasks, int sms_task_count,
     const int *device_sms_task_count, const int *device_middle,
-    int sms_task_upper_bound)
+    int sms_task_upper_bound, const int *sms_self_indices)
 {
     const HybridLaunchConfig config = makeHybridLaunchConfig(
         tra_range.end - tra_range.begin, sms_task_count,
@@ -218,7 +219,7 @@ void computeDensityHybrid(
     launchDensityHybridKernel(
         config.block_count, config.sms_only, micro_cell_offsets, tra_range,
         buffers, compact_indices, cell_offsets, cell_particle_counts,
-        block_tasks, device_sms_task_count, device_middle);
+        block_tasks, device_sms_task_count, device_middle, sms_self_indices);
 }
 
 void computeForceHybrid(
@@ -226,7 +227,7 @@ void computeForceHybrid(
     ParticleBufferList buffers, int *compact_indices, int *cell_offsets,
     int *cell_particle_counts, const BlockTask *block_tasks, int sms_task_count,
     const int *device_sms_task_count, const int *device_middle,
-    int sms_task_upper_bound
+    int sms_task_upper_bound, const int *sms_self_indices
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
     , int cell_count, SameCellForceAccum *same_cell_force_accum
 #endif
@@ -245,7 +246,7 @@ void computeForceHybrid(
     launchForceHybridKernel(
         config.block_count, config.sms_only, micro_cell_offsets, tra_range,
         buffers, compact_indices, cell_offsets, cell_particle_counts,
-        block_tasks, device_sms_task_count, device_middle
+        block_tasks, device_sms_task_count, device_middle, sms_self_indices
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
         , same_cell_force_accum
 #endif

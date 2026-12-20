@@ -9,6 +9,7 @@
 #define _PARTICLE_BUFFER_H
 
 #include <windows.h>
+#include "core/compile_config.h"
 #include "core/cuda_call_check.h"
 
 typedef unsigned int uint;
@@ -114,30 +115,30 @@ struct ParticleIdxRange {
 };
 
 struct ParticleBufferList {
-    float4* __restrict__ position_d;
-    float4* __restrict__ evaluated_velocity;
-    float3* __restrict__ velocity;
-    float3* __restrict__ acceleration;
+    float4* __restrict__ position_d = nullptr;
+    float4* __restrict__ evaluated_velocity = nullptr;
+    float3* __restrict__ velocity = nullptr;
+    float3* __restrict__ acceleration = nullptr;
 
-    float3* __restrict__ final_position;
+    float3* __restrict__ final_position = nullptr;
 
     // PCI-SPH fields
-    float3* predicted_pos;
-    float3* correction_pressure_force;
-    float* pressure;
-    float* predicted_density;
-    float* densityError;
-    float* correction_pressure;
+    float3* predicted_pos = nullptr;
+    float3* correction_pressure_force = nullptr;
+    float* pressure = nullptr;
+    float* predicted_density = nullptr;
+    float* densityError = nullptr;
+    float* correction_pressure = nullptr;
 
-    unsigned int* __restrict__ color;
-    condition* phase;   // particle phase/type
+    unsigned int* __restrict__ color = nullptr;
+    condition* phase = nullptr;   // particle phase/type
 
-    Vlmfraction* vlfrt;
-    mixVelocity* mixV;
-    DriftVelocity* Vm;
-    mixPressure* mixP;
-    mixMass* mixM;
-    mixDensity* Mixden;
+    Vlmfraction* vlfrt = nullptr;
+    mixVelocity* mixV = nullptr;
+    DriftVelocity* Vm = nullptr;
+    mixPressure* mixP = nullptr;
+    mixMass* mixM = nullptr;
+    mixDensity* Mixden = nullptr;
 
     __device__ condition & getPhase(unsigned int idx) {
         return phase[idx];

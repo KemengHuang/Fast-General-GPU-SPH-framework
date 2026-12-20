@@ -162,6 +162,9 @@ void knComputeCellDensityTRA9(ParticleBufferList &buff_list, CDAPData *self_data
 {
     if (0 == cell_num) return;
     int end_idx = cell_offset + cell_num;
+#if GSPH_USE_REGISTER_SMS
+    #pragma unroll 4
+#endif
     for (int i = cell_offset; i < end_idx; ++i)
     {
         float4 neighbor_pos = __ldg(&buff_list.position_d[i]);
@@ -276,26 +279,58 @@ void knComputeMixDensityTRA(ParticleBufferList buff_list, int *cell_offset, int 
 }
 
 #if GSPH_USE_REGISTER_SMS
+constexpr int kDensityIndepTileCap = 95;
+constexpr int kDensityIndepFlushBatch = 64;
+
 __device__ __forceinline__
-void accumulateDensityNeighborBatch(const float4 *neighbor_positions,
-                                    int batch_base, CDAPData *self_data,
-                                    int neighbor_count)
+void accumulateDensityOneNeighbor(
+    const float4& neighbor_position, CDAPData *self_data, float kernel_h2)
 {
-    #pragma unroll 4
+    const float dis_2 = distance_square(self_data->pos, neighbor_position);
+    if (kernel_h2 < dis_2 || kFloatSmall > dis_2)
+        return;
+    const float h2_r2 = kernel_h2 - dis_2;
+    self_data->pos.w += h2_r2 * h2_r2 * h2_r2;
+}
+
+template <int kFixedCount>
+__device__ __forceinline__
+void accumulateDensityNeighborBatchFixed(
+    const float4 *__restrict__ neighbor_positions,
+    CDAPData *self_data, float kernel_h2)
+{
+    #pragma unroll 8
+    for (int src = 0; src < kFixedCount; ++src)
+    {
+        const float4 neighbor_position = neighbor_positions[src];
+        const float dis_2 = distance_square(self_data->pos, neighbor_position);
+        if (kernel_h2 < dis_2 || kFloatSmall > dis_2)
+            continue;
+        const float h2_r2 = kernel_h2 - dis_2;
+        self_data->pos.w += h2_r2 * h2_r2 * h2_r2;
+    }
+}
+
+__device__ __forceinline__
+void accumulateDensityNeighborBatchTail(
+    const float4 *__restrict__ neighbor_positions,
+    CDAPData *self_data, int neighbor_count, float kernel_h2)
+{
+    #pragma unroll 1
     for (int src = 0; src < neighbor_count; ++src)
     {
-        float4 neighbor_position = neighbor_positions[batch_base + src];
-        float dis_2 = distance_square(self_data->pos, neighbor_position);
-        if (kDevSysPara.kernel_2 < dis_2 || kFloatSmall > dis_2)
+        const float4 neighbor_position = neighbor_positions[src];
+        const float dis_2 = distance_square(self_data->pos, neighbor_position);
+        if (kernel_h2 < dis_2 || kFloatSmall > dis_2)
             continue;
-        float h2_r2 = kDevSysPara.kernel_2 - dis_2;
+        const float h2_r2 = kernel_h2 - dis_2;
         self_data->pos.w += h2_r2 * h2_r2 * h2_r2;
     }
 }
 #endif
 
 template <bool kSmsOnly>
-__global__ __launch_bounds__(kSmsBlockThreads, 24)
+__global__ __launch_bounds__(kHybridBlockThreads, 1536 / kHybridBlockThreads)
 void computeDensityHybridKernel(
     int *__restrict__ micro_cell_offsets, ParticleIdxRange tra_range,
     ParticleBufferList buffers, int *__restrict__ compact_indices,
@@ -303,7 +338,8 @@ void computeDensityHybridKernel(
     int *__restrict__ cell_particle_counts,
     const BlockTask *__restrict__ block_tasks,
     const int *__restrict__ device_sms_task_count,
-    const int *__restrict__ device_middle)
+    const int *__restrict__ device_middle,
+    const int *__restrict__ sms_self_indices)
 {
     int tra_block_count = 0;
     if constexpr (!kSmsOnly)
@@ -318,12 +354,12 @@ void computeDensityHybridKernel(
         const int tra_particle_count = tra_range.end;
 #endif
         tra_block_count = ceil_int(
-            tra_particle_count - tra_range.begin, kSmsBlockThreads);
+            tra_particle_count - tra_range.begin, kHybridBlockThreads);
 
         if (blockIdx.x < tra_block_count)
         {
-            int sorted_index = threadIdx.x
-                + __umul24(blockIdx.x, blockDim.x) + tra_range.begin;
+            int sorted_index = static_cast<int>(threadIdx.x
+                + blockIdx.x * blockDim.x) + tra_range.begin;
             if (sorted_index >= tra_particle_count) return;
 
             const int self_idx = __ldg(&compact_indices[sorted_index]);
@@ -332,8 +368,36 @@ void computeDensityHybridKernel(
             self_data.pos.w = 0;
 
             const ushort3 micro_cell = ParticlePos2CellPosM(
-                self_data.pos, kDevSysPara.inv_cell_size);
+                self_data.pos, kDevSysPara.inv_cell_size,
+                kDevSysPara.grid_size);
             const ushort3 coarse_cell = calCI(micro_cell);
+#if GSPH_USE_REGISTER_SMS
+            const float cell_size = kDevSysPara.cell_size;
+            const float inv_cell_size = kDevSysPara.inv_cell_size;
+            const float eps_r2 = kDevSysPara.kernel_2 * 1.0001f + 1e-12f;
+            const float eps_d = cell_size * 1e-4f;
+            const ushort3 grid_size = kDevSysPara.grid_size;
+            #pragma unroll 1
+            for (int dz = -1; dz <= 1; ++dz)
+            {
+                const int nz = static_cast<int>(coarse_cell.z) + dz;
+                if (nz < 0 || nz >= static_cast<int>(grid_size.z)) continue;
+                #pragma unroll 1
+                for (int dy = -1; dy <= 1; ++dy)
+                {
+                    const int ny = static_cast<int>(coarse_cell.y) + dy;
+                    if (ny < 0 || ny >= static_cast<int>(grid_size.y)) continue;
+                    const ParticleIdxRange neighbor_range =
+                        findTraNeighborParticleRangeSpherical(
+                            micro_cell_offsets, self_data.pos, coarse_cell,
+                            ny, nz, grid_size, cell_size, inv_cell_size,
+                            eps_r2, eps_d);
+                    knComputeCellDensityTRA9(
+                        buffers, &self_data, neighbor_range.begin,
+                        neighbor_range.end - neighbor_range.begin);
+                }
+            }
+#else
             const int local_micro_x = micro_cell.x & 3;
 
             for (int neighbor_row = 0; neighbor_row < 9; ++neighbor_row)
@@ -348,6 +412,7 @@ void computeDensityHybridKernel(
                     buffers, &self_data, neighbor_range.begin,
                     neighbor_range.end - neighbor_range.begin);
             }
+#endif
 
             self_data.pos.w *= kDevSysPara.density_scale;
             self_data.pos.w += kDevSysPara.self_density;
@@ -370,36 +435,42 @@ void computeDensityHybridKernel(
 
         int sms_block_index = blockIdx.x - tra_block_count;
 #if HYBRID_DEVICE_GRID_SIZING
-        if (sms_block_index * kSmsTasksPerBlock >=
+        if (sms_block_index * kHybridSmsTasksPerBlock >=
             __ldg(device_sms_task_count))
             return;
 #endif
-        const int first_task_index = sms_block_index * kSmsTasksPerBlock;
+        const int first_task_index =
+            sms_block_index * kHybridSmsTasksPerBlock;
         int task_index = first_task_index
             + (threadIdx.x >> 5);
+#if GSPH_USE_REGISTER_SMS
+        if (task_index >= __ldg(device_sms_task_count))
+            return;
+#endif
         const BlockTask task = block_tasks[task_index];
 
         ushort3 cell_pos = task.cell_pos;
 
         const int cell_begin = task.cell_begin;
         const int cell_particle_count = task.cell_particle_count;
-        int self_idx = cell_begin + task.p_offset
+        int raw_self_idx = cell_begin + task.p_offset
             + (threadIdx.x & (kSmsTaskParticles - 1));
 
         int cell_end = cell_begin + cell_particle_count;
-        const bool active = self_idx < cell_end;
+        const bool active = raw_self_idx < cell_end;
 
         CDAPData self_data;
 
 #if GSPH_USE_REGISTER_SMS
-        // Partial tasks still execute warp-uniform neighbor loops.  Give their
-        // inactive lanes a valid duplicate self particle so the hot loop does
-        // not need a per-batch activity branch and never reads uninitialized
-        // register state.
-        const int safe_self_idx = active ? self_idx : cell_end - 1;
-        self_data.pos = __ldg(&buffers.position_d[safe_self_idx]);
+        // Partial tasks still execute warp-uniform neighbor loops. Give
+        // inactive lanes the last Hilbert-ordered particle of this cell so warp
+        // AABB reductions stay tight and never read out-of-task particles.
+        const int safe_raw_idx = active ? raw_self_idx : (cell_end - 1);
+        const int self_idx = __ldg(&sms_self_indices[safe_raw_idx]);
+        self_data.pos = __ldg(&buffers.position_d[self_idx]);
         self_data.pos.w = 0;
 #else
+        const int self_idx = raw_self_idx;
         if (active)
         {
             self_data.pos = __ldg(&buffers.position_d[self_idx]);
@@ -408,101 +479,96 @@ void computeDensityHybridKernel(
 #endif
 
 #if GSPH_USE_REGISTER_SMS
-        // Keep independent tasks on the register iterator. If the historical
-        // judgeTask policy marks a same-cell pair, use the combined bounds in
-        // its first descriptor and let both warps consume one shared batch.
+        // Lock-free multi-warp CTA: 8 contiguous same/adjacent-cell warps share
+        // the SM's expanded L1 cache with zero CTA-wide barrier stalls, while
+        // each warp streams tight AABB survivors through a constant-base 95-slot
+        // shared tile for 64-neighbor uniform-broadcast consumption.
         {
-            __shared__ SmsNeighborIterator neighbor_iterator;
-            __shared__ float4 neighbor_positions[kSmsBlockThreads];
-#if GSPH_ENABLE_SMS_LOCAL_MERGE
-            __shared__ SmsSharedIteratorState shared_iterator_state;
-            const bool share_neighbor_space =
-                block_tasks[first_task_index].isSame != 0;
-#else
-            constexpr bool share_neighbor_space = false;
-#endif
+            __shared__ float4 warp_staging_all[
+                kHybridSmsTasksPerBlock * kDensityIndepTileCap];
+            __shared__ SmsSharedRowDesc shared_rows[
+                kHybridSmsTasksPerBlock][9];
 
-            if (share_neighbor_space)
+            const float kernel_h2 = kDevSysPara.kernel_2;
+            const float cull_h2 = kernel_h2 * 1.0001f + 1e-12f;
+            const int tid = static_cast<int>(threadIdx.x);
+            const int warp_id = tid >> 5;
+            const int task_lane = tid & (kSmsTaskParticles - 1);
+            float4 *warp_positions =
+                warp_staging_all + warp_id * kDensityIndepTileCap;
+
+            float3 bmin, bmax;
+            computeWarpPositionBounds(self_data.pos, bmin, bmax);
+
+            SmsSharedRowDesc *my_rows = shared_rows[warp_id];
+            SmsWarpSharedNeighborStream stream;
+            stream.initialize(
+                bmin, bmax, my_rows, micro_cell_offsets, cell_pos,
+                kDevSysPara.grid_size, kDevSysPara.cell_size,
+                kDevSysPara.inv_cell_size, kernel_h2);
+
+            int staged = 0;
+            while (true)
             {
-#if GSPH_ENABLE_SMS_LOCAL_MERGE
-                const unsigned int paired_bounds =
-                    block_tasks[first_task_index].paired_bounds;
-                neighbor_iterator.initializeShared(
-                    paired_bounds & 3,
-                    (paired_bounds >> 2) & 3,
-                    (paired_bounds >> 4) & 3,
-                    (paired_bounds >> 6) & 3,
-                    (paired_bounds >> 8) & 3,
-                    (paired_bounds >> 10) & 3,
-                    micro_cell_offsets,
-                    cell_pos, kDevSysPara.grid_size,
-                    shared_iterator_state);
-                while (true)
-                {
-                    int neighbor_begin = 0;
-                    const int neighbor_count =
-                        neighbor_iterator.nextSharedBatch(
-                            micro_cell_offsets, neighbor_begin,
-                            shared_iterator_state);
-                    if (neighbor_count == 0) break;
+                int neighbor_idx = 0;
+                const int filled = stream.nextBatch<kSmsTaskParticles>(
+                    my_rows, micro_cell_offsets,
+                    task_lane, 0, neighbor_idx);
+                if (filled == 0) break;
 
-                    if (threadIdx.x < neighbor_count)
-                    {
-                        neighbor_positions[threadIdx.x] = __ldg(
-                            &buffers.position_d[
-                                neighbor_begin + threadIdx.x]);
-                    }
-                    __syncthreads();
-                    if (active)
-                    {
-                        accumulateDensityNeighborBatch(
-                            neighbor_positions, 0, &self_data,
-                            neighbor_count);
-                    }
-                    __syncthreads();
+                float4 cand_pos;
+                bool keep = false;
+                if (task_lane < filled)
+                {
+                    cand_pos = __ldg(&buffers.position_d[neighbor_idx]);
+                    const float cx =
+                        fminf(fmaxf(cand_pos.x, bmin.x), bmax.x)
+                        - cand_pos.x;
+                    const float cy =
+                        fminf(fmaxf(cand_pos.y, bmin.y), bmax.y)
+                        - cand_pos.y;
+                    const float cz =
+                        fminf(fmaxf(cand_pos.z, bmin.z), bmax.z)
+                        - cand_pos.z;
+                    keep = (cx * cx + cy * cy + cz * cz <= cull_h2);
                 }
-#endif
+
+                const unsigned int keep_mask =
+                    __ballot_sync(kFullWarpMask, keep);
+                if (keep_mask == 0u) continue;
+
+                if (keep)
+                {
+                    unsigned int lanemask_lt;
+                    asm("mov.u32 %0, %%lanemask_lt;"
+                        : "=r"(lanemask_lt));
+                    const int dst =
+                        staged + __popc(keep_mask & lanemask_lt);
+                    warp_positions[dst] = cand_pos;
+                }
+                staged += __popc(keep_mask);
+
+                if (staged >= kDensityIndepFlushBatch)
+                {
+                    __syncwarp(kFullWarpMask);
+                    accumulateDensityNeighborBatchFixed<
+                        kDensityIndepFlushBatch>(
+                        warp_positions, &self_data, kernel_h2);
+                    staged -= kDensityIndepFlushBatch;
+                    __syncwarp(kFullWarpMask);
+                    if (task_lane < staged)
+                    {
+                        warp_positions[task_lane] = warp_positions[
+                            kDensityIndepFlushBatch + task_lane];
+                    }
+                    __syncwarp(kFullWarpMask);
+                }
             }
-            else
+            if (staged > 0)
             {
-                // A warp whose p_offset is past the cell has no self-particles.
-                const bool warp_has_work =
-                    task.p_offset < cell_particle_count;
-                if (warp_has_work)
-                {
-                    int iterator_cell;
-                    int iterator_offset;
-                    int iterator_segment;
-                    neighbor_iterator.initialize(
-                        task.xxi, task.xxx, task.yyi, task.yyy,
-                        task.zzi, task.zzz, micro_cell_offsets,
-                        cell_pos, kDevSysPara.grid_size,
-                        iterator_cell, iterator_offset,
-                        iterator_segment);
-                    while (true)
-                    {
-                        const int task_lane =
-                            threadIdx.x & (kSmsTaskParticles - 1);
-                        int neighbor_begin = 0;
-                        int neighbor_count = neighbor_iterator.nextBatch(
-                            micro_cell_offsets, neighbor_begin,
-                            iterator_cell, iterator_offset,
-                            iterator_segment);
-                        if (neighbor_count == 0) break;
-                        if (task_lane < neighbor_count)
-                        {
-                            neighbor_positions[threadIdx.x] = __ldg(
-                                &buffers.position_d[
-                                    neighbor_begin + task_lane]);
-                        }
-                        const int task_base = threadIdx.x - task_lane;
-                        __syncwarp(kFullWarpMask);
-                        accumulateDensityNeighborBatch(
-                            neighbor_positions, task_base, &self_data,
-                            neighbor_count);
-                        __syncwarp(kFullWarpMask);
-                    }
-                }
+                __syncwarp(kFullWarpMask);
+                accumulateDensityNeighborBatchTail(
+                    warp_positions, &self_data, staged, kernel_h2);
             }
         }
 #else
@@ -569,21 +635,21 @@ void launchDensityHybridKernel(
     ParticleIdxRange tra_range, ParticleBufferList buffers,
     int *compact_indices, int *cell_offsets, int *cell_particle_counts,
     const BlockTask *block_tasks, const int *device_sms_task_count,
-    const int *device_middle)
+    const int *device_middle, const int *sms_self_indices)
 {
     if (sms_only)
     {
-        computeDensityHybridKernel<true><<<block_count, kSmsBlockThreads>>>(
+        computeDensityHybridKernel<true><<<block_count, kHybridBlockThreads>>>(
             micro_cell_offsets, tra_range, buffers, compact_indices,
             cell_offsets, cell_particle_counts, block_tasks,
-            device_sms_task_count, device_middle);
+            device_sms_task_count, device_middle, sms_self_indices);
     }
     else
     {
-        computeDensityHybridKernel<false><<<block_count, kSmsBlockThreads>>>(
+        computeDensityHybridKernel<false><<<block_count, kHybridBlockThreads>>>(
             micro_cell_offsets, tra_range, buffers, compact_indices,
             cell_offsets, cell_particle_counts, block_tasks,
-            device_sms_task_count, device_middle);
+            device_sms_task_count, device_middle, sms_self_indices);
     }
 }
 

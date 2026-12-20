@@ -30,7 +30,7 @@ void launchDensityHybridKernel(
     ParticleIdxRange tra_range, ParticleBufferList buffers,
     int *compact_indices, int *cell_offsets, int *cell_particle_counts,
     const BlockTask *block_tasks, const int *device_sms_task_count,
-    const int *device_middle);
+    const int *device_middle, const int *sms_self_indices);
 
 }
 

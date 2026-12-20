@@ -12,8 +12,7 @@ __global__ void copyParticleDataToVBOsKernel(ParticleBufferList buffer_list,
                                              float3 *device_positions,
                                              uint *device_colors)
 {
-    const unsigned int index = threadIdx.x +
-                               __umul24(blockIdx.x, blockDim.x);
+    const unsigned int index = threadIdx.x + blockIdx.x * blockDim.x;
     if (index >= particle_count) return;
 
     device_positions[index] = buffer_list.final_position[index];

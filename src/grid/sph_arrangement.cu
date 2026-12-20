@@ -167,8 +167,8 @@ __global__ void CountingSort_Result(int *p_offset_p, int *p_offset, int *hash, i
         new_data.position_d[p_id] = old_data.position_d[id];
         new_data.velocity[p_id] = old_data.velocity[id];
         new_data.evaluated_velocity[p_id] = old_data.evaluated_velocity[id];
-        new_data.color[p_id] = old_data.color[id];
-//        new_data.phase[p_id] = old_data.phase[id];
+        if (new_data.color && old_data.color && new_data.color != old_data.color)
+            new_data.color[p_id] = old_data.color[id];
     }
 }
 __global__ void CountingSort_Result_two(int *p_offset, int *hash, int *hash_new, int *cell_offset,int num, ParticleBufferList old_data, ParticleBufferList new_data)
@@ -256,6 +256,7 @@ __global__ void Get_offset_and_num(int *cell_type, int *pcell_num_two, int *pd_c
 }
 void Arrangement::CountingSortCUDA()
 {
+    ensureLegacyBuffersAllocated();
     int num_thread = 256;
     int num_block = ceil_int(nump_, num_thread);
     int num_blockc = ceil_int(numc_+1, num_thread);
@@ -403,6 +404,7 @@ void get_num_offset(int *start_i, int *end_i, int *cell_of, int* cell_num, unsig
 
 void Arrangement::CountingSortCUDA_Two()
 {
+    ensureLegacyBuffersAllocated();
     int numCell = numc_ << 1;
     int num_thread = 256;
     int num_block = ceil_int(nump_, num_thread);
@@ -605,34 +607,23 @@ void countCellNum(int *hash, float4 *position, float inv_cell_size, ushort3 grid
 /****************************** Arrangement ******************************/
 
 Arrangement::Arrangement(ParticleBufferObject &buff_list, ParticleBufferObject &buff_temp,unsigned int nump, unsigned int nump_capacity, float inv_cell_size, ushort3 grid_size)
-    : buff_list_(buff_list), buff_temp_(buff_temp),  nump_(nump), nump_capacity_(nump_capacity), cell_size_(1.0f / inv_cell_size), inv_cell_size_(inv_cell_size), grid_size_(grid_size)
+    : buff_list_(buff_list), buff_temp_(buff_temp), nump_(nump), nump_capacity_(nump_capacity), cell_size_(1.0f / inv_cell_size), inv_cell_size_(inv_cell_size), grid_size_(grid_size)
 {
     numc_ = grid_size.x * grid_size.y * grid_size.z;
 
-    //CUDA_SAFE_CALL(cudaMalloc(&d_start_index_, numc_ * sizeof(int)));
-    //CUDA_SAFE_CALL(cudaMalloc(&d_end_index_, numc_ * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&d_hash_, nump_capacity * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&d_index_, nump_capacity * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&d_index_alt_, nump_capacity * sizeof(int)));
-    // SMS
-	CUDA_SAFE_CALL(cudaMalloc(&d_hash_p, nump_capacity * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&hashp, nump_capacity * sizeof(int)));
-    //CUDA_SAFE_CALL(cudaMalloc(&indexp, nump_ * sizeof(int)));
+    CUDA_SAFE_CALL(cudaMalloc(&d_sort_pairs_, nump_capacity_ * sizeof(uint2)));
+    CUDA_SAFE_CALL(cudaMalloc(&d_index_, nump_capacity_ * sizeof(int)));
+    CUDA_SAFE_CALL(cudaMalloc(&d_index_alt_, nump_capacity_ * sizeof(int)));
 
     CUDA_SAFE_CALL(cudaMalloc(&d_block_reqs_, numc_ * sizeof(int)));
-
-
     CUDA_SAFE_CALL(cudaMalloc(&d_task_array_offset_32_, numc_ * sizeof(int)));
-
-    CUDA_SAFE_CALL(cudaMalloc(&d_breqs_offset_, numc_ * sizeof(int)));
-    //CUDA_SAFE_CALL(cudaMalloc(&cell_num_, numc_ * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&cell_num_two, (2 * numc_+1) * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&cell_type, numc_ * sizeof(int)));
-
+#if GSPH_USE_REGISTER_SMS
+    CUDA_SAFE_CALL(cudaMalloc(&d_active_sms_cells_, numc_ * sizeof(int)));
+#endif
 
     const size_t task_capacity =
         ceil_int(static_cast<int>(nump_capacity_), kSmsTaskParticles)
-        + numc_ + kSmsTasksPerBlock;
+        + numc_ + kHybridSmsTasksPerBlock + kSmsTasksPerBlock;
     CUDA_SAFE_CALL(cudaMalloc(&d_block_task_,
                               task_capacity * sizeof(BlockTask)));
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
@@ -640,79 +631,103 @@ Arrangement::Arrangement(ParticleBufferObject &buff_list, ParticleBufferObject &
         &d_same_cell_force_accum_,
         nump_capacity_ * sizeof(SameCellForceAccum)));
 #endif
-    CUDA_SAFE_CALL(cudaMalloc(&d_num_block_, sizeof(int)));
 
-    CUDA_SAFE_CALL(cudaMalloc(&d_hybrid_counts_, 2 * sizeof(int)));
+    CUDA_SAFE_CALL(cudaMalloc(&d_hybrid_counts_, 3 * sizeof(int)));
     d_middle_value_ = d_hybrid_counts_;
     d_num_cta_ = d_hybrid_counts_ + 1;
+    d_num_sms_cells_ = d_hybrid_counts_ + 2;
     CUDA_SAFE_CALL(cudaMallocHost(
         &h_hybrid_counts_pinned_, 2 * sizeof(int)));
     h_middle_value_pinned_ = h_hybrid_counts_pinned_;
     h_num_cta_pinned_ = h_hybrid_counts_pinned_ + 1;
+    CUDA_SAFE_CALL(cudaEventCreateWithFlags(
+        &counts_ready_event_, cudaEventDisableTiming));
 
-    CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_, (numc_+1) * sizeof(int)));
-
-    //CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_data, (numc_ + 1) * sizeof(int)));
-
+    CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_, (numc_ + 1) * sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc(&d_cell_nump_, numc_ * sizeof(int)));
-
-
-    CUDA_SAFE_CALL(cudaMalloc(&d_p_offset_, nump_ * sizeof(int)));
-
-    CUDA_SAFE_CALL(cudaMalloc(&d_p_offset_p, nump_ * sizeof(int)));
-
-	CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_M, (numc_ * 64 + 1) * sizeof(int)));
-	CUDA_SAFE_CALL(cudaMalloc(&d_cell_nump_M, (numc_ * 64 + 1) * sizeof(int)));
+    CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_M, (numc_ * 64 + 1) * sizeof(int)));
+    d_cell_nump_M = d_cell_offset_M;
 
     allocateCubTempStorage();
 
-    preallocBlockSumsInt(numc_);
+    CUDA_SAFE_CALL(cudaMemset(d_hybrid_counts_, 0, 3 * sizeof(int)));
+}
 
-    CUDA_SAFE_CALL(cudaMemset(d_num_cta_, 0, sizeof(int)));
-
+void Arrangement::ensureLegacyBuffersAllocated()
+{
+    if (!d_hash_)
+        CUDA_SAFE_CALL(cudaMalloc(&d_hash_, nump_capacity_ * sizeof(int)));
+    if (!hashp)
+        CUDA_SAFE_CALL(cudaMalloc(&hashp, nump_capacity_ * sizeof(int)));
+    if (!d_p_offset_)
+        CUDA_SAFE_CALL(cudaMalloc(&d_p_offset_, nump_capacity_ * sizeof(int)));
+    if (!d_hash_p)
+        CUDA_SAFE_CALL(cudaMalloc(&d_hash_p, nump_capacity_ * sizeof(int)));
+    if (!d_p_offset_p)
+        CUDA_SAFE_CALL(cudaMalloc(&d_p_offset_p, nump_capacity_ * sizeof(int)));
+    if (!cell_num_two)
+        CUDA_SAFE_CALL(cudaMalloc(&cell_num_two, (2 * numc_ + 1) * sizeof(int)));
+    if (!d_breqs_offset_)
+        CUDA_SAFE_CALL(cudaMalloc(&d_breqs_offset_, numc_ * sizeof(int)));
+    if (!cell_type)
+        CUDA_SAFE_CALL(cudaMalloc(&cell_type, numc_ * sizeof(int)));
+    if (!d_num_block_)
+        CUDA_SAFE_CALL(cudaMalloc(&d_num_block_, sizeof(int)));
+    if (!d_start_index_)
+        CUDA_SAFE_CALL(cudaMalloc(&d_start_index_, numc_ * sizeof(int)));
+    if (!d_end_index_)
+        CUDA_SAFE_CALL(cudaMalloc(&d_end_index_, numc_ * sizeof(int)));
+    if (!legacy_prescan_allocated_)
+    {
+        preallocBlockSumsInt(numc_);
+        legacy_prescan_allocated_ = true;
+    }
 }
 
 Arrangement::~Arrangement()
 {
-    CUDA_SAFE_CALL(cudaFree(cell_type));
-    CUDA_SAFE_CALL(cudaFree(d_task_array_offset_32_));
-    CUDA_SAFE_CALL(cudaFree(d_p_offset_));
-
-
-    CUDA_SAFE_CALL(cudaFree(d_p_offset_p));
-
-    CUDA_SAFE_CALL(cudaFree(hashp));
-    //CUDA_SAFE_CALL(cudaFree(indexp));
-    //CUDA_SAFE_CALL(cudaFree(d_start_index_));
-    //CUDA_SAFE_CALL(cudaFree(d_end_index_));
-    CUDA_SAFE_CALL(cudaFree(d_hash_));
-	CUDA_SAFE_CALL(cudaFree(d_hash_p));
-    CUDA_SAFE_CALL(cudaFree(d_index_));
-    CUDA_SAFE_CALL(cudaFree(d_index_alt_));
-    CUDA_SAFE_CALL(cudaFree(d_block_reqs_));
-    CUDA_SAFE_CALL(cudaFree(d_breqs_offset_));
-    CUDA_SAFE_CALL(cudaFree(d_block_task_));
+    if (counts_ready_event_)
+    {
+        CUDA_SAFE_CALL(cudaEventDestroy(counts_ready_event_));
+        counts_ready_event_ = nullptr;
+    }
+    if (cell_type) CUDA_SAFE_CALL(cudaFree(cell_type));
+    if (d_task_array_offset_32_) CUDA_SAFE_CALL(cudaFree(d_task_array_offset_32_));
+    if (d_active_sms_cells_) CUDA_SAFE_CALL(cudaFree(d_active_sms_cells_));
+    if (d_sort_pairs_) CUDA_SAFE_CALL(cudaFree(d_sort_pairs_));
+    if (d_p_offset_) CUDA_SAFE_CALL(cudaFree(d_p_offset_));
+    if (d_p_offset_p) CUDA_SAFE_CALL(cudaFree(d_p_offset_p));
+    if (hashp) CUDA_SAFE_CALL(cudaFree(hashp));
+    if (d_hash_) CUDA_SAFE_CALL(cudaFree(d_hash_));
+    if (d_hash_p) CUDA_SAFE_CALL(cudaFree(d_hash_p));
+    if (d_start_index_) CUDA_SAFE_CALL(cudaFree(d_start_index_));
+    if (d_end_index_) CUDA_SAFE_CALL(cudaFree(d_end_index_));
+    if (d_index_) CUDA_SAFE_CALL(cudaFree(d_index_));
+    if (d_index_alt_) CUDA_SAFE_CALL(cudaFree(d_index_alt_));
+    if (d_block_reqs_) CUDA_SAFE_CALL(cudaFree(d_block_reqs_));
+    if (d_breqs_offset_) CUDA_SAFE_CALL(cudaFree(d_breqs_offset_));
+    if (d_block_task_) CUDA_SAFE_CALL(cudaFree(d_block_task_));
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
-    CUDA_SAFE_CALL(cudaFree(d_same_cell_force_accum_));
+    if (d_same_cell_force_accum_) CUDA_SAFE_CALL(cudaFree(d_same_cell_force_accum_));
 #endif
-    CUDA_SAFE_CALL(cudaFree(d_num_block_));
-    CUDA_SAFE_CALL(cudaFree(d_hybrid_counts_));
+    if (d_num_block_) CUDA_SAFE_CALL(cudaFree(d_num_block_));
+    if (d_hybrid_counts_) CUDA_SAFE_CALL(cudaFree(d_hybrid_counts_));
     d_hybrid_counts_ = nullptr;
     d_middle_value_ = nullptr;
     d_num_cta_ = nullptr;
+    d_num_sms_cells_ = nullptr;
     if (h_hybrid_counts_pinned_)
         CUDA_SAFE_CALL(cudaFreeHost(h_hybrid_counts_pinned_));
     h_hybrid_counts_pinned_ = nullptr;
     h_middle_value_pinned_ = nullptr;
     h_num_cta_pinned_ = nullptr;
-    //CUDA_SAFE_CALL(cudaFree(cell_num_));
-    CUDA_SAFE_CALL(cudaFree(cell_num_two));
+    if (cell_num_two) CUDA_SAFE_CALL(cudaFree(cell_num_two));
 
-    //CUDA_SAFE_CALL(cudaFree(d_cell_offset_data));
-    CUDA_SAFE_CALL(cudaFree(d_cell_offset_));
-    CUDA_SAFE_CALL(cudaFree(d_cell_nump_));
-	CUDA_SAFE_CALL(cudaFree(d_cell_offset_M));
-	CUDA_SAFE_CALL(cudaFree(d_cell_nump_M));
+    if (d_cell_offset_) CUDA_SAFE_CALL(cudaFree(d_cell_offset_));
+    if (d_cell_nump_) CUDA_SAFE_CALL(cudaFree(d_cell_nump_));
+    if (d_cell_offset_M) CUDA_SAFE_CALL(cudaFree(d_cell_offset_M));
+    d_cell_offset_M = nullptr;
+    d_cell_nump_M = nullptr;
 
     if (d_cub_temp_) {
         CUDA_SAFE_CALL(cudaFree(d_cub_temp_));
@@ -720,8 +735,10 @@ Arrangement::~Arrangement()
         cub_temp_bytes_ = 0;
     }
 
-    deallocBlockSumsInt();
-
+    if (legacy_prescan_allocated_) {
+        deallocBlockSumsInt();
+        legacy_prescan_allocated_ = false;
+    }
 }
 
 void Arrangement::allocateCubTempStorage()
@@ -731,18 +748,19 @@ void Arrangement::allocateCubTempStorage()
     size_t bytes_for_key_sort = 0;
     size_t bytes_for_pair_sort = 0;
     const int particle_capacity = static_cast<int>(nump_capacity_);
+    int *null_keys = nullptr;
 
     CUDA_SAFE_CALL(cub::DeviceScan::ExclusiveSum(
-        nullptr, bytes_for_cell_scan, d_cell_nump_M, d_cell_offset_M,
+        nullptr, bytes_for_cell_scan, d_cell_offset_M, d_cell_offset_M,
         numc_ * 64 + 1));
     CUDA_SAFE_CALL(cub::DeviceScan::ExclusiveSum(
         nullptr, bytes_for_task_scan, d_block_reqs_,
         d_task_array_offset_32_, numc_));
     CUDA_SAFE_CALL(cub::DeviceRadixSort::SortKeys(
-        nullptr, bytes_for_key_sort, d_hash_, hashp,
+        nullptr, bytes_for_key_sort, null_keys, null_keys,
         particle_capacity));
     CUDA_SAFE_CALL(cub::DeviceRadixSort::SortPairs(
-        nullptr, bytes_for_pair_sort, d_hash_, hashp,
+        nullptr, bytes_for_pair_sort, null_keys, null_keys,
         d_index_, d_index_alt_, particle_capacity));
 
     cub_temp_bytes_ = bytes_for_cell_scan;
@@ -791,6 +809,7 @@ void s_clean_data(int *cell_nump, unsigned int nump) {
 }
 
 void Arrangement::CSInsertParticles() {
+    ensureLegacyBuffersAllocated();
     int num_thread = 128;
     int num_block = ceil_int(nump_, num_thread);
     int num_blockc = ceil_int(numc_, num_thread);
@@ -883,37 +902,268 @@ void knArrangeTasksFixed(BlockTask *block_tasks, int *num_block, int *block_reqs
 }
 
 __global__
-void knArrangeSmsTasks(
-    const int *__restrict__ hash, const int *__restrict__ cell_offsets,
+void knCompactTraParticles(
+    const int *__restrict__ cell_offsets,
     const int *__restrict__ cell_particle_counts,
-    BlockTask *__restrict__ block_tasks, int *total_task_count,
     const int *__restrict__ cell_task_counts,
-    const int *__restrict__ cell_task_offsets, int cell_count,
+    int *__restrict__ total_tra_count,
+    int *__restrict__ tra_indices,
+    int cell_count)
+{
+    const int cell_id = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+                      + static_cast<int>(threadIdx.x);
+    const int particle_count =
+        (cell_id < cell_count) ? __ldg(&cell_particle_counts[cell_id]) : 0;
+
+    int particle_begin = 0;
+    int sms_particle_count = 0;
+    int tra_count = 0;
+    if (particle_count > 0)
+    {
+        particle_begin = __ldg(&cell_offsets[cell_id]);
+        const int task_count = __ldg(&cell_task_counts[cell_id]);
+        sms_particle_count = min(particle_count, task_count * kSmsTaskParticles);
+        tra_count = particle_count - sms_particle_count;
+    }
+
+    const unsigned int tra_mask = __ballot_sync(kFullWarpMask, tra_count > 0);
+    if (tra_mask == 0u) return;
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    int prefix = tra_count;
+    #pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1)
+    {
+        const int n = __shfl_up_sync(kFullWarpMask, prefix, offset);
+        if (lane >= offset) prefix += n;
+    }
+    int warp_base = 0;
+    if (lane == 31)
+    {
+        warp_base = atomicAdd(total_tra_count, prefix);
+    }
+    warp_base = __shfl_sync(kFullWarpMask, warp_base, 31);
+    if (tra_count > 0)
+    {
+        const int dst = warp_base + (prefix - tra_count);
+        const int src = particle_begin + sms_particle_count;
+        for (int k = 0; k < tra_count; ++k)
+        {
+            tra_indices[dst + k] = src + k;
+        }
+    }
+}
+
+__device__ __forceinline__ int findMicroCellForParticle(
+    const int *__restrict__ micro_cell_offsets,
+    int mc_base,
+    int target_idx)
+{
+    int lo = 0;
+    #pragma unroll
+    for (int step = 32; step > 0; step >>= 1)
+    {
+        if (__ldg(&micro_cell_offsets[mc_base + lo + step]) <= target_idx)
+            lo += step;
+    }
+    return lo;
+}
+
+__global__
+void knBuildCoarseCellsAndBlockReqs(
+    const int *__restrict__ micro_cell_offsets,
+    int *__restrict__ cell_particle_counts,
+    int *__restrict__ cell_offsets,
+    int *__restrict__ block_reqs,
+    int *__restrict__ hybrid_counts,
     ushort3 grid_size)
 {
-    const int cell_id = threadIdx.x + __umul24(blockDim.x, blockIdx.x);
-    if (cell_id >= cell_count) return;
-
-    const int particle_begin = cell_offsets[cell_id];
-    const int particle_count = cell_particle_counts[cell_id];
-    const int task_begin = cell_task_offsets[cell_id];
-    const int task_count = cell_task_counts[cell_id];
-    if (task_count == 0)
+    const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+                  + static_cast<int>(threadIdx.x);
+    if (idx == 0)
     {
-        if (cell_id == cell_count - 1)
-            *total_task_count = task_begin;
+        hybrid_counts[0] = 0; // d_middle_value_
+        hybrid_counts[2] = 0; // d_num_sms_cells_
+    }
+
+    const int grid_x = static_cast<int>(grid_size.x);
+    const int grid_y = static_cast<int>(grid_size.y);
+    const int slice_size = grid_x * grid_y;
+    const int numc = slice_size * static_cast<int>(grid_size.z);
+    if (idx >= numc) return;
+
+    const int idi = idx << 6;
+    const int begin = __ldg(&micro_cell_offsets[idi]);
+    const int end = __ldg(&micro_cell_offsets[idi + 64]);
+    const int nump_self = end - begin;
+    cell_offsets[idx] = begin;
+    cell_particle_counts[idx] = nump_self;
+    if (idx == numc - 1)
+    {
+        cell_offsets[numc] = end;
+    }
+
+    if (nump_self == 0)
+    {
+        block_reqs[idx] = 0;
         return;
     }
 
+    int totaln = nump_self;
+    const int x = idx % grid_x;
+    const int yz = idx / grid_x;
+    const int y = yz % grid_y;
+
+    if (x > 0)
+        totaln += begin - __ldg(&micro_cell_offsets[idi - 64]);
+    if (x + 1 < grid_x)
+        totaln += __ldg(&micro_cell_offsets[idi + 128]) - end;
+    if (y > 0)
+    {
+        const int n_idi = (idx - grid_x) << 6;
+        totaln += __ldg(&micro_cell_offsets[n_idi + 64])
+                - __ldg(&micro_cell_offsets[n_idi]);
+    }
+    if (y + 1 < grid_y)
+    {
+        const int n_idi = (idx + grid_x) << 6;
+        totaln += __ldg(&micro_cell_offsets[n_idi + 64])
+                - __ldg(&micro_cell_offsets[n_idi]);
+    }
+    if (idx >= slice_size)
+    {
+        const int n_idi = (idx - slice_size) << 6;
+        totaln += __ldg(&micro_cell_offsets[n_idi + 64])
+                - __ldg(&micro_cell_offsets[n_idi]);
+    }
+    if (idx + slice_size < numc)
+    {
+        const int n_idi = (idx + slice_size) << 6;
+        totaln += __ldg(&micro_cell_offsets[n_idi + 64])
+                - __ldg(&micro_cell_offsets[n_idi]);
+    }
+
+    if (totaln < 96 && nump_self < 15)
+    {
+        block_reqs[idx] = 0;
+    }
+    else if (totaln < 60)
+    {
+        block_reqs[idx] = (nump_self + 27) >> 5;
+    }
+    else
+    {
+        block_reqs[idx] = (nump_self + 31) >> 5;
+    }
+}
+
+__global__
+void knArrangeSmsTasks(
+    const int *__restrict__ micro_cell_offsets,
+    const int *__restrict__ cell_offsets,
+    const int *__restrict__ cell_particle_counts,
+    BlockTask *__restrict__ block_tasks,
+    int *__restrict__ total_task_count,
+    int *__restrict__ total_tra_count,
+    int *__restrict__ total_sms_cells,
+    int *__restrict__ tra_indices,
+    int *__restrict__ active_sms_cells,
+    const int *__restrict__ cell_task_counts,
+    const int *__restrict__ cell_task_offsets,
+    int cell_count,
+    ushort3 grid_size)
+{
+    const int cell_id = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
+                      + static_cast<int>(threadIdx.x);
+    const int particle_count =
+        (cell_id < cell_count) ? __ldg(&cell_particle_counts[cell_id]) : 0;
+
+    int particle_begin = 0;
+    int task_count = 0;
+    int sms_particle_count = 0;
+    int tra_count = 0;
+    if (particle_count > 0)
+    {
+        particle_begin = __ldg(&cell_offsets[cell_id]);
+        task_count = __ldg(&cell_task_counts[cell_id]);
+        sms_particle_count = min(particle_count, task_count * kSmsTaskParticles);
+        tra_count = particle_count - sms_particle_count;
+    }
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const unsigned int tra_mask = __ballot_sync(kFullWarpMask, tra_count > 0);
+    if (tra_mask != 0u)
+    {
+        int prefix = tra_count;
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1)
+        {
+            const int n = __shfl_up_sync(kFullWarpMask, prefix, offset);
+            if (lane >= offset) prefix += n;
+        }
+        int warp_base = 0;
+        if (lane == 31)
+        {
+            warp_base = atomicAdd(total_tra_count, prefix);
+        }
+        warp_base = __shfl_sync(kFullWarpMask, warp_base, 31);
+        if (tra_count > 0)
+        {
+            const int dst = warp_base + (prefix - tra_count);
+            const int src = particle_begin + sms_particle_count;
+            for (int k = 0; k < tra_count; ++k)
+            {
+                tra_indices[dst + k] = src + k;
+            }
+        }
+    }
+
+#if GSPH_USE_REGISTER_SMS
+    const unsigned int sms_cell_mask =
+        __ballot_sync(kFullWarpMask, task_count > 0);
+    if (sms_cell_mask != 0u)
+    {
+        const int leader = __ffs(sms_cell_mask) - 1;
+        int warp_cell_base = 0;
+        if (lane == leader)
+        {
+            warp_cell_base =
+                atomicAdd(total_sms_cells, __popc(sms_cell_mask));
+        }
+        warp_cell_base = __shfl_sync(kFullWarpMask, warp_cell_base, leader);
+        if (task_count > 0)
+        {
+            unsigned int lanemask_lt;
+            asm("mov.u32 %0, %%lanemask_lt;" : "=r"(lanemask_lt));
+            active_sms_cells[
+                warp_cell_base + __popc(sms_cell_mask & lanemask_lt)] = cell_id;
+        }
+    }
+#else
+    (void)total_sms_cells;
+    (void)active_sms_cells;
+#endif
+
+    if (cell_id >= cell_count) return;
+    if (cell_id == cell_count - 1)
+    {
+        *total_task_count = __ldg(&cell_task_offsets[cell_id]) + task_count;
+    }
+    if (task_count == 0) return;
+
+    const int task_begin = __ldg(&cell_task_offsets[cell_id]);
     const ushort3 cell_pos = CellIdx2CellPos(cell_id, grid_size);
+    const int mc_base = cell_id << 6;
 
     for (int local_task = 0; local_task < task_count; ++local_task)
     {
         const int particle_offset = local_task * kSmsTaskParticles;
-        const int first_hash = hash[particle_begin + particle_offset];
+        const int first_hash = findMicroCellForParticle(
+            micro_cell_offsets, mc_base, particle_begin + particle_offset);
         const int last_offset = min(
-            particle_offset + kSmsTaskParticles - 1, particle_count - 1);
-        const int last_hash = hash[particle_begin + last_offset];
+            particle_offset + kSmsTaskParticles - 1, sms_particle_count - 1);
+        const int last_hash = findMicroCellForParticle(
+            micro_cell_offsets, mc_base, particle_begin + last_offset);
 
         const int min_x = (first_hash >> 4) & 3;
         const int max_x = (last_hash >> 4) & 3;
@@ -926,7 +1176,7 @@ void knArrangeSmsTasks(
         task.cellid = cell_id;
         task.cell_pos = cell_pos;
         task.cell_begin = particle_begin;
-        task.cell_particle_count = particle_count;
+        task.cell_particle_count = sms_particle_count;
         task.p_offset = static_cast<unsigned short>(particle_offset);
         task.isSame = 0;
         task.xxi = static_cast<char>(min_x);
@@ -959,15 +1209,13 @@ void knArrangeSmsTasks(
             task.yyy, task.zzi, task.zzz);
         block_tasks[task_begin + local_task] = task;
     }
-
-    if (cell_id == cell_count - 1)
-        *total_task_count = task_begin + task_count;
 }
 __global__
 void judgeTask(BlockTask *block_tasks, const int *num_block)
 {
     const int pair_index =
-        threadIdx.x + __umul24(blockDim.x, blockIdx.x);
+        static_cast<int>(threadIdx.x)
+        + static_cast<int>(blockDim.x) * static_cast<int>(blockIdx.x);
     const int first_index = pair_index << 1;
     const int task_count = __ldg(num_block);
     if (first_index >= task_count) return;
@@ -1031,8 +1279,124 @@ void padIndependentSmsTasks(BlockTask *block_tasks,
     block_tasks[task_count].p_offset += kSmsTaskParticles;
 }
 
+#if GSPH_USE_REGISTER_SMS
+// Face-connected 3D Hilbert Hamiltonian path over the 4x4x4 micro-cell grid
+// ((mx << 4) | (mz << 2) | my). Every step has Manhattan distance 1 and every
+// aligned 8-entry block is an exact 2x2x2 spatial octant. Grouping SMS warp
+// lanes along this curve shrinks each 32-particle warp AABB while keeping all
+// particles inside each micro-cell contiguous for coalesced global loads/stores,
+// without altering physical storage or neighbor accumulation order (0-ULP).
+__constant__ unsigned char kHilbert64[64] = {
+    0x00, 0x10, 0x14, 0x04, 0x05, 0x15, 0x11, 0x01,
+    0x02, 0x12, 0x13, 0x03, 0x07, 0x17, 0x16, 0x06,
+    0x0a, 0x0b, 0x0f, 0x0e, 0x1e, 0x1f, 0x1b, 0x1a,
+    0x19, 0x09, 0x08, 0x18, 0x1c, 0x0c, 0x0d, 0x1d,
+    0x2d, 0x3d, 0x3c, 0x2c, 0x28, 0x38, 0x39, 0x29,
+    0x2a, 0x2b, 0x2f, 0x2e, 0x3e, 0x3f, 0x3b, 0x3a,
+    0x36, 0x26, 0x27, 0x37, 0x33, 0x23, 0x22, 0x32,
+    0x31, 0x21, 0x25, 0x35, 0x34, 0x24, 0x20, 0x30
+};
+
+__global__
+void knBuildHilbertSmsIndices(
+    const int *__restrict__ micro_cell_offsets,
+    const int *__restrict__ cell_offsets,
+    const int *__restrict__ cell_particle_counts,
+    const int *__restrict__ cell_task_counts,
+    const int *__restrict__ active_sms_cells,
+    const int *__restrict__ active_sms_cell_count,
+    int *__restrict__ sms_self_indices)
+{
+    constexpr int kWarpsPerBlock = 4;
+    __shared__ int s_raw_begin[kWarpsPerBlock][65];
+    __shared__ int s_hilbert_src[kWarpsPerBlock][64];
+    __shared__ int s_hilbert_prefix[kWarpsPerBlock][65];
+
+    const int active_count = __ldg(active_sms_cell_count);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int global_warp =
+        static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_id;
+    const int total_warps =
+        static_cast<int>(gridDim.x) * kWarpsPerBlock;
+
+    const int sub0 = static_cast<int>(kHilbert64[lane]);
+    const int sub1 = static_cast<int>(kHilbert64[32 + lane]);
+
+    for (int active_idx = global_warp;
+         active_idx < active_count;
+         active_idx += total_warps)
+    {
+        const int cell_id = __ldg(&active_sms_cells[active_idx]);
+        const int task_count = __ldg(&cell_task_counts[cell_id]);
+        const int cell_begin = __ldg(&cell_offsets[cell_id]);
+        const int raw_particle_count = __ldg(&cell_particle_counts[cell_id]);
+        const int particle_count =
+            min(raw_particle_count, task_count * kSmsTaskParticles);
+        if (particle_count <= 0) continue;
+
+        const int sms_end = cell_begin + particle_count;
+        const int mc_base = cell_id << 6;
+        s_raw_begin[warp_id][lane] =
+            min(__ldg(&micro_cell_offsets[mc_base + lane]), sms_end);
+        s_raw_begin[warp_id][32 + lane] =
+            min(__ldg(&micro_cell_offsets[mc_base + 32 + lane]), sms_end);
+        if (lane == 0)
+        {
+            s_raw_begin[warp_id][64] = sms_end;
+        }
+        __syncwarp(kFullWarpMask);
+
+        const int b0 = s_raw_begin[warp_id][sub0];
+        const int c0 = s_raw_begin[warp_id][sub0 + 1] - b0;
+        const int b1 = s_raw_begin[warp_id][sub1];
+        const int c1 = s_raw_begin[warp_id][sub1 + 1] - b1;
+        s_hilbert_src[warp_id][lane] = b0;
+        s_hilbert_src[warp_id][32 + lane] = b1;
+
+        int p0 = c0;
+        int p1 = c1;
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1)
+        {
+            const int n0 = __shfl_up_sync(kFullWarpMask, p0, offset);
+            const int n1 = __shfl_up_sync(kFullWarpMask, p1, offset);
+            if (lane >= offset)
+            {
+                p0 += n0;
+                p1 += n1;
+            }
+        }
+        const int half_total = __shfl_sync(kFullWarpMask, p0, 31);
+        if (lane == 0)
+        {
+            s_hilbert_prefix[warp_id][0] = 0;
+        }
+        s_hilbert_prefix[warp_id][lane + 1] = p0;
+        s_hilbert_prefix[warp_id][33 + lane] = half_total + p1;
+        __syncwarp(kFullWarpMask);
+
+        for (int out_i = lane; out_i < particle_count; out_i += 32)
+        {
+            int lo = 0;
+            #pragma unroll
+            for (int step = 32; step > 0; step >>= 1)
+            {
+                if (s_hilbert_prefix[warp_id][lo + step] <= out_i)
+                    lo += step;
+            }
+            sms_self_indices[cell_begin + out_i] =
+                s_hilbert_src[warp_id][lo]
+                + (out_i - s_hilbert_prefix[warp_id][lo]);
+        }
+        __syncwarp(kFullWarpMask);
+    }
+}
+#endif
+
 void Arrangement::arrangeSmsTasks(
-    const int *hash, const int *cell_offsets,
+    const int *micro_cell_offsets, const int *cell_offsets,
     const int *cell_particle_counts, BlockTask *tasks,
     const int *cell_task_counts, const int *cell_task_offsets)
 {
@@ -1040,33 +1404,50 @@ void Arrangement::arrangeSmsTasks(
     const int block_count = ceil_int(numc_, thread_count);
 
     knArrangeSmsTasks<<<block_count, thread_count>>>(
-        hash, cell_offsets, cell_particle_counts, tasks, d_num_cta_,
-        cell_task_counts, cell_task_offsets, numc_, grid_size_);
+        micro_cell_offsets, cell_offsets, cell_particle_counts, tasks,
+        d_num_cta_, d_middle_value_, d_num_sms_cells_, d_index_,
+        d_active_sms_cells_, cell_task_counts, cell_task_offsets,
+        numc_, grid_size_);
 
 #if !HYBRID_DEVICE_GRID_SIZING
-	CUDA_SAFE_CALL(cudaMemcpyAsync(
+    CUDA_SAFE_CALL(cudaMemcpyAsync(
         h_hybrid_counts_pinned_, d_hybrid_counts_, 2 * sizeof(int),
         cudaMemcpyDeviceToHost, 0));
-	CUDA_SAFE_CALL(cudaStreamSynchronize(0));
-	h_num_cta_ = *h_num_cta_pinned_;
-	middle_value_ = *h_middle_value_pinned_;
+    CUDA_SAFE_CALL(cudaEventRecord(counts_ready_event_, 0));
 #endif
 
 #if GSPH_ENABLE_HISTORICAL_ISSAME
-#if HYBRID_DEVICE_GRID_SIZING
-    // Match the historical no-readback launch: judgeTask reads the actual
-    // count on device and excess threads exit immediately.
-    const int task_bound = ceil_int(nump_, kSmsTaskParticles) + numc_;
+    // Enqueue judgeTask and Hilbert index generation before synchronizing on
+    // counts_ready_event_, so the GPU executes both in parallel with PCIe D2H
+    // and host thread wakeup instead of stalling the stream.
+    const int task_bound =
+        ceil_int(static_cast<int>(nump_), kSmsTaskParticles)
+        + static_cast<int>(numc_);
     const int pair_bound = ceil_int(task_bound, kSmsTasksPerBlock);
     judgeTask<<<ceil_int(pair_bound, thread_count), thread_count>>>(
         tasks, d_num_cta_);
 #else
-    const int pair_count = ceil_int(h_num_cta_, kSmsTasksPerBlock);
-    judgeTask<<<ceil_int(pair_count, thread_count), thread_count>>>(
-        tasks, d_num_cta_);
-#endif
-#else
     padIndependentSmsTasks<<<1, 1>>>(tasks, d_num_cta_);
+#endif
+
+#if GSPH_USE_REGISTER_SMS
+    constexpr int kHilbertMaxBlocks = 1024;
+    const int max_needed_blocks = ceil_int(static_cast<int>(numc_), 4);
+    const int hilbert_blocks =
+        max_needed_blocks < kHilbertMaxBlocks ? max_needed_blocks : kHilbertMaxBlocks;
+    if (hilbert_blocks > 0)
+    {
+        knBuildHilbertSmsIndices<<<hilbert_blocks, 128>>>(
+            micro_cell_offsets, cell_offsets, cell_particle_counts,
+            cell_task_counts, d_active_sms_cells_, d_num_sms_cells_,
+            d_index_alt_);
+    }
+#endif
+
+#if !HYBRID_DEVICE_GRID_SIZING
+    CUDA_SAFE_CALL(cudaEventSynchronize(counts_ready_event_));
+    middle_value_ = *h_middle_value_pinned_;
+    h_num_cta_ = *h_num_cta_pinned_;
 #endif
 }
 
@@ -1096,6 +1477,7 @@ void Arrangement::arrangeBlockTasksFixed(BlockTask* d_task_array, int* d_cta_req
 
 }
 void Arrangement::assignTasksFixedCTA() {
+    ensureLegacyBuffersAllocated();
     int num_thread = 128;
     int num_block = ceil_int(nump_, num_thread);
     int num_blockc = ceil_int(numc_ + 1, num_thread);
@@ -1139,6 +1521,7 @@ void Arrangement::assignTasksFixedCTA() {
 
 void Arrangement::arrangeSMSMode()
 {
+    ensureLegacyBuffersAllocated();
     //cudaEvent_t start, end;
     //CUDA_SAFE_CALL(cudaEventCreate(&start));
     //CUDA_SAFE_CALL(cudaEventCreate(&end));
@@ -1190,6 +1573,7 @@ void Arrangement::countNum()
 int xixi = 0;
 void Arrangement::CountingSort_O()
 {
+    ensureLegacyBuffersAllocated();
 
 
 
@@ -1307,95 +1691,123 @@ void Arrangement::CountingSort_O()
 }
 
 __global__ void CountingSort_Result_M(
-    const int *__restrict__ p_offset, const int *__restrict__ hash,
-    int *__restrict__ hash_new, const int *__restrict__ cell_offset,
+    const uint2 *__restrict__ sort_pairs,
+    const int *__restrict__ cell_offset,
     int num, ParticleBufferList old_data, ParticleBufferList new_data)
 {
     const int source_index =
-        __umul24(blockDim.x, blockIdx.x) + threadIdx.x;
+        static_cast<int>(blockDim.x) * static_cast<int>(blockIdx.x)
+        + static_cast<int>(threadIdx.x);
     if (source_index >= num) return;
 
-    const int micro_cell = hash[source_index];
+    const uint2 key_off = __ldcs(&sort_pairs[source_index]);
     const int destination_index =
-        cell_offset[micro_cell] + p_offset[source_index];
-    hash_new[destination_index] = micro_cell;
+        __ldg(&cell_offset[key_off.x]) + static_cast<int>(key_off.y);
 
+    // Keep sorted position_d L2-resident because the density pass consumes it
+    // immediately; stream dead old buffers and deferred velocity buffers (.cs)
+    // so they do not evict position_d or d_cell_offset_M from the L2 cache.
     new_data.position_d[destination_index] =
-        old_data.position_d[source_index];
-    new_data.velocity[destination_index] = old_data.velocity[source_index];
-    new_data.evaluated_velocity[destination_index] =
-        old_data.evaluated_velocity[source_index];
-    // Density overwrites color for every live TRA/SMS particle later in the
-    // same frame, so carrying it through the sort is wasted bandwidth.
-}
-__global__ void CountingSort_Cell_SumM(int *p_offset, int *hashId, int *cell_numbers, int iSize, float4 *position, float inv_cell_size, ushort3 grid_size)
-{
-	int x_id = __umul24(blockDim.x, blockIdx.x) + threadIdx.x;
+        __ldcs(&old_data.position_d[source_index]);
 
-	if (x_id < iSize)
-	{
-		int hid = ParticlePos2CellIdxM(position[x_id], grid_size, inv_cell_size);
-		hashId[x_id] = hid;// >> 6;
-		p_offset[x_id] = atomicAdd(cell_numbers + hid, 1);
-	}
+    const float *__restrict__ src_vel =
+        reinterpret_cast<const float *>(&old_data.velocity[source_index]);
+    float *__restrict__ dst_vel =
+        reinterpret_cast<float *>(&new_data.velocity[destination_index]);
+    const float vx = __ldcs(&src_vel[0]);
+    const float vy = __ldcs(&src_vel[1]);
+    const float vz = __ldcs(&src_vel[2]);
+    __stcs(&dst_vel[0], vx);
+    __stcs(&dst_vel[1], vy);
+    __stcs(&dst_vel[2], vz);
+
+    __stcs(&new_data.evaluated_velocity[destination_index],
+           __ldcs(&old_data.evaluated_velocity[source_index]));
 }
+
+__global__ void CountingSort_Cell_SumM(
+    uint2 *__restrict__ sort_pairs,
+    int *__restrict__ cell_numbers,
+    int iSize,
+    const float4 *__restrict__ position,
+    float inv_cell_size,
+    ushort3 grid_size)
+{
+    const int x_id =
+        static_cast<int>(blockDim.x) * static_cast<int>(blockIdx.x)
+        + static_cast<int>(threadIdx.x);
+    if (x_id >= iSize) return;
+
+    const int hid = ParticlePos2CellIdxM(
+        __ldg(&position[x_id]), grid_size, inv_cell_size);
+    const unsigned int active_mask = __activemask();
+    const unsigned int peer_mask = __match_any_sync(active_mask, hid);
+    const int leader = __ffs(peer_mask) - 1;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    int base_offset = 0;
+    if (lane == leader)
+    {
+        base_offset = atomicAdd(&cell_numbers[hid], __popc(peer_mask));
+    }
+    base_offset = __shfl_sync(peer_mask, base_offset, leader);
+    unsigned int lanemask_lt;
+    asm("mov.u32 %0, %%lanemask_lt;" : "=r"(lanemask_lt));
+    const int offset = base_offset + __popc(peer_mask & lanemask_lt);
+
+    sort_pairs[x_id] = make_uint2(
+        static_cast<unsigned int>(hid),
+        static_cast<unsigned int>(offset));
+}
+
 __global__ void calculate_cell_info(int *cell_Numx, int *cell_Offset, int *cell_Offset_M, int numc)
 {
-	int id = __umul24(blockDim.x, blockIdx.x) + threadIdx.x;
-	if (id < numc)
-	{
-		int idi = (id << 6);
-		cell_Numx[id] = cell_Offset_M[idi + 64] - cell_Offset_M[idi];
-		cell_Offset[id] = cell_Offset_M[idi];
-	}
+    const int id =
+        static_cast<int>(blockDim.x) * static_cast<int>(blockIdx.x)
+        + static_cast<int>(threadIdx.x);
+    if (id < numc)
+    {
+        const int idi = (id << 6);
+        const int begin = __ldg(&cell_Offset_M[idi]);
+        cell_Numx[id] = __ldg(&cell_Offset_M[idi + 64]) - begin;
+        cell_Offset[id] = begin;
+    }
 }
-void Arrangement::CountingSort_O_M()
+
+void Arrangement::sortParticlesMicroGrid()
 {
+    constexpr int num_thread = 256;
+    const int num_block = ceil_int(static_cast<int>(nump_), num_thread);
+    const int numCN = static_cast<int>(numc_) << 6;
 
-	int num_thread = 256;
-	int num_block = ceil_int(nump_, num_thread);
-	int numCN = (numc_ <<6);
+    CUDA_SAFE_CALL(cudaMemsetAsync(
+        d_cell_offset_M, 0x00, sizeof(int) * (numCN + 1), 0));
+    CountingSort_Cell_SumM<<<num_block, num_thread>>>(
+        d_sort_pairs_, d_cell_offset_M, static_cast<int>(nump_),
+        buff_list_.get_buff_list().position_d,
+        inv_cell_size_, grid_size_);
 
-	CUDA_SAFE_CALL(cudaMemsetAsync(
-		d_cell_nump_M, 0x00, sizeof(int) * (numCN + 1), 0));
-	CountingSort_Cell_SumM<<<num_block, num_thread>>>(
-		d_p_offset_, d_hash_, d_cell_nump_M, nump_,
-		buff_list_.get_buff_list().position_d,
-		inv_cell_size_, grid_size_);
+    CUDA_SAFE_CALL(cub::DeviceScan::ExclusiveSum(
+        d_cub_temp_, cub_temp_bytes_,
+        d_cell_offset_M, d_cell_offset_M, numCN + 1));
 
-	//cudaMemcpy(d_cell_offset_M + 1, d_cell_nump_M, sizeof(int)* numCN, cudaMemcpyDeviceToDevice);
-	//CountingSort_Offest_P(num_blockc, num_thread, d_cell_offset_M, numCN + 1);
-
-
-	cub::DeviceScan::ExclusiveSum(d_cub_temp_, cub_temp_bytes_,
-                                  d_cell_nump_M, d_cell_offset_M, numCN + 1);
-
-	CountingSort_Result_M<<<num_block, num_thread>>>(
-        d_p_offset_, d_hash_, hashp, d_cell_offset_M, nump_,
+    CountingSort_Result_M<<<num_block, num_thread>>>(
+        d_sort_pairs_, d_cell_offset_M, static_cast<int>(nump_),
         buff_list_.get_buff_list(), buff_temp_.get_buff_list());
 
-	calculate_cell_info << <ceil_int(numc_, num_thread), num_thread >> >(d_cell_nump_, d_cell_offset_, d_cell_offset_M, numc_);
+    buff_list_.swapObj(buff_temp_);
+}
 
-	//std::ofstream out("xixixixixixixixixixixixixi.txt");
-
-
-	//int *cellnum = new int[numc_];
-	//int *celloff = new int[numc_];
-	//cudaMemcpy(celloff, d_cell_offset_, numc_*sizeof(int), cudaMemcpyDeviceToHost);
-	//cudaMemcpy(cellnum, d_cell_nump_, numc_*sizeof(int), cudaMemcpyDeviceToHost);
-
-	//for (int i = 0; i < numc_; i++){
-	//	out << cellnum[i] << "   " << celloff[i] << std::endl;
-	//}
-
-	int *p = d_hash_;
-	d_hash_ = hashp;
-	hashp = p;
-	buff_list_.swapObj(buff_temp_);
+void Arrangement::CountingSort_O_M()
+{
+    constexpr int num_thread = 256;
+    sortParticlesMicroGrid();
+    calculate_cell_info<<<ceil_int(static_cast<int>(numc_), num_thread), num_thread>>>(
+        d_cell_nump_, d_cell_offset_, d_cell_offset_M, static_cast<int>(numc_));
 }
 
 void Arrangement::CountingSortCUDA_Two9()
 {
+    ensureLegacyBuffersAllocated();
     int numCell = numc_ << 1;
     int num_thread = 256;
     int num_block = ceil_int(nump_, num_thread);
@@ -1458,30 +1870,16 @@ void Arrangement::CountingSortCUDA_Two9()
 
 void Arrangement::CountingSortCUDA_Two9_M()
 {
-	int numCell = numc_ << 1;
-	int num_thread = 256;
-	int num_block = ceil_int(nump_, num_thread);
-	int num_blockc = ceil_int(numCell, num_thread);
-
-	CUDA_SAFE_CALL(cudaMemsetAsync(cell_num_two, 0x00, sizeof(int)* (numCell), 0));
-
-	//clean_data << <num_blockc, num_thread >> >(cell_num_two, numCell+1);
-	
-	CountingSort_Cell_Sum_two_M<<<num_block, num_thread>>>(
-        d_hash_p, d_p_offset_p, d_hash_, cell_num_two, nump_,
-        d_block_reqs_, numc_, d_cell_offset_);
-	cub::DeviceScan::InclusiveSum(d_cub_temp_, cub_temp_bytes_,
-                                  cell_num_two, cell_num_two, numCell);
-
-	CountingSort_Result_two9 << <num_block, num_thread >> >(d_p_offset_p, d_hash_p, hashp, cell_num_two, d_index_, nump_);
-	unsigned int shared_mem_size = (num_thread + 1) * sizeof(int);
-	CUDA_SAFE_CALL(cudaMemsetAsync(d_middle_value_, 0xFF, sizeof(int), 0));
-	knFindHybridModeMiddleValue << <num_block, num_thread, shared_mem_size >> >(numc_, d_middle_value_, hashp, nump_);
-    // Both contiguous launch counts are copied once after SMS task generation
-    // in arrangeSmsTasks(), immediately before their shared stream sync.
+    constexpr int thread_count = 128;
+    const int block_count = ceil_int(static_cast<int>(numc_), thread_count);
+    CUDA_SAFE_CALL(cudaMemsetAsync(d_middle_value_, 0, sizeof(int), 0));
+    knCompactTraParticles<<<block_count, thread_count>>>(
+        d_cell_offset_, d_cell_nump_, d_block_reqs_,
+        d_middle_value_, d_index_, static_cast<int>(numc_));
 }
 
 int Arrangement::arrangeHybridMode9(){
+    ensureLegacyBuffersAllocated();
     CountingSort_O();
     gpu_model::calculateBlockRequirementHybridMode(
         d_cell_nump_, d_block_reqs_, grid_size_);
@@ -1492,19 +1890,31 @@ int Arrangement::arrangeHybridMode9(){
 }
 void Arrangement::arrangeHybridFrame()
 {
-    CountingSort_O_M();
-    gpu_model::calculateBlockRequirementHybridMode(
-        d_cell_nump_, d_block_reqs_, grid_size_);
-    CountingSortCUDA_Two9_M();
-    cub::DeviceScan::ExclusiveSum(d_cub_temp_, cub_temp_bytes_,
-                                  d_block_reqs_, d_task_array_offset_32_, numc_);
+    if (nump_ == 0 || numc_ == 0)
+    {
+        middle_value_ = 0;
+        h_num_cta_ = 0;
+        return;
+    }
+
+    sortParticlesMicroGrid();
+
+    constexpr int kCoarseThreads = 256;
+    knBuildCoarseCellsAndBlockReqs<<<
+        ceil_int(static_cast<int>(numc_), kCoarseThreads), kCoarseThreads>>>(
+        d_cell_offset_M, d_cell_nump_, d_cell_offset_,
+        d_block_reqs_, d_hybrid_counts_, grid_size_);
+
+    CUDA_SAFE_CALL(cub::DeviceScan::ExclusiveSum(
+        d_cub_temp_, cub_temp_bytes_,
+        d_block_reqs_, d_task_array_offset_32_, numc_));
+
     arrangeSmsTasks(
-        d_hash_, d_cell_offset_, d_cell_nump_, d_block_task_,
+        d_cell_offset_M, d_cell_offset_, d_cell_nump_, d_block_task_,
         d_block_reqs_, d_task_array_offset_32_);
-    // The TRA/SMS split point stays on device (d_middle_value_); the physics
-    // kernels clamp and consume it there.
 }
 int Arrangement::arrangeHybridMode(){
+    ensureLegacyBuffersAllocated();
     //calculateHash();
     //CountingSort_O();
 
@@ -1646,17 +2056,45 @@ void Arrangement::resetNumParticle(unsigned int nump)
 
 	if (nump_capacity_ < nump_)
 	{
-		CUDA_SAFE_CALL(cudaFree(d_hash_));
-		CUDA_SAFE_CALL(cudaFree(hashp));
-		CUDA_SAFE_CALL(cudaFree(d_hash_p));
+		CUDA_SAFE_CALL(cudaFree(d_sort_pairs_));
 		CUDA_SAFE_CALL(cudaFree(d_index_));
 		CUDA_SAFE_CALL(cudaFree(d_index_alt_));
+		CUDA_SAFE_CALL(cudaFree(d_block_task_));
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
 		CUDA_SAFE_CALL(cudaFree(d_same_cell_force_accum_));
 #endif
-		CUDA_SAFE_CALL(cudaMalloc(&d_hash_, nump_ * sizeof(int)));
-		CUDA_SAFE_CALL(cudaMalloc(&hashp, nump_ * sizeof(int)));
-		CUDA_SAFE_CALL(cudaMalloc(&d_hash_p, nump_ * sizeof(int)));
+		if (d_hash_)
+		{
+			CUDA_SAFE_CALL(cudaFree(d_hash_));
+			CUDA_SAFE_CALL(cudaMalloc(&d_hash_, nump_ * sizeof(int)));
+		}
+		if (hashp)
+		{
+			CUDA_SAFE_CALL(cudaFree(hashp));
+			CUDA_SAFE_CALL(cudaMalloc(&hashp, nump_ * sizeof(int)));
+		}
+		if (d_p_offset_)
+		{
+			CUDA_SAFE_CALL(cudaFree(d_p_offset_));
+			CUDA_SAFE_CALL(cudaMalloc(&d_p_offset_, nump_ * sizeof(int)));
+		}
+		if (d_hash_p)
+		{
+			CUDA_SAFE_CALL(cudaFree(d_hash_p));
+			CUDA_SAFE_CALL(cudaMalloc(&d_hash_p, nump_ * sizeof(int)));
+		}
+		if (d_p_offset_p)
+		{
+			CUDA_SAFE_CALL(cudaFree(d_p_offset_p));
+			CUDA_SAFE_CALL(cudaMalloc(&d_p_offset_p, nump_ * sizeof(int)));
+		}
+
+		const size_t task_capacity =
+			ceil_int(static_cast<int>(nump_), kSmsTaskParticles)
+			+ numc_ + kHybridSmsTasksPerBlock + kSmsTasksPerBlock;
+		CUDA_SAFE_CALL(cudaMalloc(&d_block_task_,
+								  task_capacity * sizeof(BlockTask)));
+		CUDA_SAFE_CALL(cudaMalloc(&d_sort_pairs_, nump_ * sizeof(uint2)));
 		CUDA_SAFE_CALL(cudaMalloc(&d_index_, nump_ * sizeof(int)));
 		CUDA_SAFE_CALL(cudaMalloc(&d_index_alt_, nump_ * sizeof(int)));
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
@@ -1671,16 +2109,18 @@ void Arrangement::resetNumParticle(unsigned int nump)
 
 void Arrangement::calculateHash()
 {
+    ensureLegacyBuffersAllocated();
     int num_thread = 256;
     int num_block = ceil_int(nump_, num_thread);
 
     knCalculateHash<<<num_block, num_thread>>>(d_hash_, d_index_, 
                                                buff_list_.get_buff_list().position_d, 
-                                               cell_size_, grid_size_, nump_);
+                                               inv_cell_size_, grid_size_, nump_);
 }
 
 void Arrangement::calculateHashWithBlockReq()
 {
+    ensureLegacyBuffersAllocated();
     int num_thread = 256;
     int num_block = ceil_int(nump_, num_thread);
     knCalculateHashWithBlockReq << <num_block, num_thread >> >(numc_, d_hash_, d_index_, d_block_reqs_, nump_);
@@ -1689,6 +2129,7 @@ void Arrangement::calculateHashWithBlockReq()
 void Arrangement::sortHash()
 {
     if (0 == nump_) return;
+    ensureLegacyBuffersAllocated();
 
     CUDA_SAFE_CALL(cub::DeviceRadixSort::SortKeys(
         d_cub_temp_, cub_temp_bytes_, d_hash_, hashp,
@@ -1701,6 +2142,7 @@ void Arrangement::sortHash()
 void Arrangement::sortIndexByHash()
 {
     if (0 == nump_) return;
+    ensureLegacyBuffersAllocated();
 
     CUDA_SAFE_CALL(cub::DeviceRadixSort::SortPairs(
         d_cub_temp_, cub_temp_bytes_, d_hash_, hashp,

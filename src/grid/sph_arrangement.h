@@ -52,6 +52,7 @@ public:
     int *getDevCellNumP() { return d_cell_nump_; }
 
     const int *getDeviceSmsTaskCount() const { return d_num_cta_; }
+    const int *getSmsSelfIndices() const { return d_index_alt_; }
     const int *getDeviceTraParticleCount() const { return d_middle_value_; }
     int getTraParticleCount() const { return middle_value_; }
     unsigned int getNumC() const { return numc_; }
@@ -96,25 +97,27 @@ private:
 
     void CSInsertParticles();
     void CSCountingSortFull();
+    void sortParticlesMicroGrid();
     void arrangeSmsTasks(
-        const int *hash, const int *cell_offsets,
+        const int *micro_cell_offsets, const int *cell_offsets,
         const int *cell_particle_counts, BlockTask *tasks,
         const int *cell_task_counts, const int *cell_task_offsets);
     void arrangeBlockTasksFixed(BlockTask* d_task_array, int* d_cta_reqs,
                                 int* d_task_array_offset, int cta_size);
     void arrangeBlockTasksFloat();
     void allocateCubTempStorage();
+    void ensureLegacyBuffersAllocated();
 
     void CSCalculateRequiredCTAsFixed(int *cat_offset, int* d_cta_reqs, int cta_size);
 
     ParticleBufferObject &buff_list_; // particle device buffer
     ParticleBufferObject &buff_temp_; // particle device buffer for replacement 
-    unsigned int nump_;             // #particles
-	unsigned int nump_capacity_;
-    unsigned int numc_;             // #cells
-    float cell_size_;
-    float inv_cell_size_;           // 1.0f / cell_size_, precomputed to avoid per-thread division
-    ushort3 grid_size_;
+    unsigned int nump_ = 0U;        // #particles
+    unsigned int nump_capacity_ = 0U;
+    unsigned int numc_ = 0U;        // #cells
+    float cell_size_ = 0.0f;
+    float inv_cell_size_ = 0.0f;    // 1.0f / cell_size_, precomputed to avoid per-thread division
+    ushort3 grid_size_{};
     int middle_value_ = 0;
     int* h_middle_value_pinned_ = nullptr; // [1] pinned host buffer for async D2H of middle_value_
     int* h_hybrid_counts_pinned_ = nullptr; // [2] contiguous middle/task-count readback
@@ -122,42 +125,43 @@ private:
     int  h_num_cta_ = 0;
     int* h_num_cta_pinned_ = nullptr;      // [1] pinned host buffer for async D2H of d_num_cta_
 
-    int* d_num_cta_;
-    int* d_hybrid_counts_ = nullptr; // [2]: middle value, SMS task count
-    int* d_cell_offset_;            // [numc] the offset in memory of the particles in each cell
-    int* d_cell_nump_;              // [numc] the number of particles in each cell
-    int* d_p_offset_;
+    int* d_num_cta_ = nullptr;
+    int* d_num_sms_cells_ = nullptr;
+    int* d_hybrid_counts_ = nullptr; // [3]: middle value, SMS task count, active SMS cell count
+    cudaEvent_t counts_ready_event_ = nullptr;
+    int* d_cell_offset_ = nullptr;   // [numc + 1] offset in memory of particles in each cell
+    int* d_cell_nump_ = nullptr;     // [numc] number of particles in each cell
+    uint2* d_sort_pairs_ = nullptr;  // [nump_capacity] packed (micro_cell, intra_cell_offset)
+    int* d_active_sms_cells_ = nullptr; // [numc] compact non-empty SMS coarse cells
+    int* d_p_offset_ = nullptr;      // lazy legacy buffer
 
-    int* d_p_offset_p;
+    int* d_p_offset_p = nullptr;
+    int* d_cell_offset_data = nullptr;
 
-    int* d_cell_offset_data;
+    int *d_start_index_ = nullptr;   // [numc] device buffer, cell start index
+    int *d_end_index_ = nullptr;     // [numc] device buffer, cell end index
+    int *d_hash_ = nullptr;          // [nump_capacity] lazy legacy buffer
+    int *d_index_ = nullptr;         // [nump_capacity]
+    int *d_index_alt_ = nullptr;     // persistent CUB SortPairs / Hilbert SMS self index output
 
-    int *d_start_index_;            // [numc]device buffer, cell start index
-    int *d_end_index_;              // [numc]device buffer, cell end index
-    int *d_hash_;                   // [nump]
-    int *d_index_;                  // [nump]
-    int *d_index_alt_;              // persistent CUB SortPairs value output
-    
-    int *hashp;                   // [nump]
-	int *d_hash_p;                   // [nump]
-   // int *indexp;
-    int *cell_num_;
-    int *cell_num_two;
-    int *cell_type;
-	int* d_cell_nump_M;
-	int* d_cell_offset_M;
+    int *hashp = nullptr;            // [nump_capacity] lazy legacy buffer
+    int *d_hash_p = nullptr;         // [nump_capacity] lazy legacy buffer
+    int *cell_num_ = nullptr;
+    int *cell_num_two = nullptr;     // lazy legacy buffer
+    int *cell_type = nullptr;        // lazy legacy buffer
+    int* d_cell_nump_M = nullptr;    // aliases d_cell_offset_M (in-place scan)
+    int* d_cell_offset_M = nullptr;
 
-
-    int* d_task_array_offset_32_;   // [numc]result of prescan
-    int *d_block_reqs_;             // [numc]for SMS Mode
-    int *d_breqs_offset_;           // [numc]result of prescan
-    int *d_num_block_;              // [1]
+    int* d_task_array_offset_32_ = nullptr; // [numc] result of prescan
+    int *d_block_reqs_ = nullptr;           // [numc] for SMS Mode
+    int *d_breqs_offset_ = nullptr;         // [numc] lazy legacy buffer
+    int *d_num_block_ = nullptr;            // [1] lazy legacy buffer
     int h_num_block_ = 0;
-    BlockTask *d_block_task_;       // [numb]
+    BlockTask *d_block_task_ = nullptr;     // [task_capacity]
     SameCellForceAccum *d_same_cell_force_accum_ = nullptr;
-    
-    int *d_middle_value_;           // [1]for Hybrid Mode
 
+    int *d_middle_value_ = nullptr;         // [1] for Hybrid Mode
+    bool legacy_prescan_allocated_ = false;
 
     // One persistent device allocation shared by CUB scans and radix sorts.
     void *d_cub_temp_ = nullptr;

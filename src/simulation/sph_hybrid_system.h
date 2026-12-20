@@ -33,6 +33,9 @@ namespace sph
 {
 
 const int kDefaultNumParticles = 65536;
+extern const char *kDefaultSceneFileName;
+
+bool initializeCudaDevice();
 
 struct Scene
 {
@@ -40,13 +43,22 @@ struct Scene
     float interval = 0.5f;
     float mass = 0.02f;
     uint recomm_nump = kDefaultNumParticles;
-	float x = 0.0f, y = 0.0f, z = 0.0f;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float kernel = 0.03f;
+    float time_step = 0.003f;
+    float rest_density = 1000.0f;
+    float gas_constant = 1.0f;
+    float viscosity = 6.5f;
+    float wall_damping = -0.5f;
 };
 
 class HybridSystem
 {
 public:
-    HybridSystem(const float3 &real_world_side, const float3 &sim_origin, bool headless = false);
+    HybridSystem(const float3 &real_world_side,
+                 const float3 &sim_origin,
+                 bool headless = false,
+                 const std::string &scene_file = kDefaultSceneFileName);
     ~HybridSystem();
 
     void tick();
@@ -56,19 +68,19 @@ public:
     uint getNumParticles();
     float3 getPosition(uint idx);
 
-	void insertParticles(unsigned int type);
+    void insertParticles(unsigned int type);
 
 #if !GSPH_HEADLESS
     void drawParticles(float rad, int size);
     void drawInfo(GLdouble w, GLdouble h);
 #endif
-	int loop;
+    int loop = 0;
 
 private:
     void initializeScene(const std::string &file_name, Scene scene);
     void initializeScene2(const std::string &file_name);
     void resetBuffer(uint nump);
-	void addParticle2(float3 position, float3 velocity, condition phase, float temperature);
+    void addParticle2(float3 position, float3 velocity, condition phase, float temperature);
     void addParticle(float3 position, float3 velocity = make_float3(0.0f, 0.0f, 0.0f), int color_type = 1);
 
     void createPersistentCudaResources();
@@ -83,18 +95,16 @@ private:
 #endif
 
     bool is_running_ = false;
+    int frame_index_ = 0;
     uint nump_ = 0U;
     uint buff_capacity_ = 0U;
     ParticleBufferObject host_buff_;
     ParticleBufferObject device_buff_;
     ParticleBufferObject device_buff_temp_;
 
-    ParticleBufferObject device_buff_data_;
-
-    SystemParameter sys_para_;
-    //std::unique_ptr<Arrangement> arrangement_;
-	Arrangement *arrangement_ = nullptr;
-	float particle_interval = 0.5f;
+    SystemParameter sys_para_{};
+    Arrangement *arrangement_ = nullptr;
+    float particle_interval = 0.5f;
 #if !GSPH_HEADLESS
     HighResolutionTimerForWin frame_timer_;
 #endif
@@ -102,15 +112,15 @@ private:
     bool headless_mode_ = false;
     bool get_detailed_time_ = false;
     float total_time_ = 0.0f;
-    float pre_time_, density_time_, force_time_;
-    bool generate_mesh_;
-	bool add_smoke_;
+    float pre_time_ = 0.0f, density_time_ = 0.0f, force_time_ = 0.0f;
+    bool generate_mesh_ = false;
+    bool add_smoke_ = false;
 
 #if !GSPH_HEADLESS
     // Rendering and CUDA-GL interop resources are absent from headless builds.
     PNGTexture particle_texture_;
-    GLuint position_vbo_;
-    GLuint color_vbo_;
+    GLuint position_vbo_ = 0;
+    GLuint color_vbo_ = 0;
 
     void registerGraphicsResources();
     void unregisterGraphicsResources();
@@ -128,12 +138,11 @@ private:
     cudaEvent_t tick_events_[5] = {};
     bool tick_events_created_ = false;
 
-	// action
-	void action1();
-	bool action1_ = false;
+    // action
+    void action1();
+    bool action1_ = false;
 
-	//sf add
-	float pcisph_density_factor;
+    float pcisph_density_factor = 0.0f;
 };
 
 }

@@ -1,0 +1,73 @@
+{
+    "version": 3,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 21,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "windows-vs2022-base",
+            "hidden": true,
+            "generator": "Visual Studio 17 2022",
+            "architecture": "x64",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_GENERATOR_TOOLSET": "v143,host=x64,cuda=$env{CUDA_PATH}",
+                "GSPH_ENABLE_IPO": "ON",
+                "GSPH_USE_REGISTER_SMS": "ON"
+            }
+        },
+        {
+            "name": "vs2022-release",
+            "displayName": "VS2022 GUI Release",
+            "description": "Use the v143 compiler and explicit CUDA integration; requires CUDA_PATH and VCPKG_ROOT.",
+            "inherits": "windows-vs2022-base",
+            "cacheVariables": {
+                "GSPH_HEADLESS": "OFF"
+            }
+        },
+        {
+            "name": "vs2022-headless",
+            "displayName": "VS2022 headless Release",
+            "inherits": "windows-vs2022-base",
+            "cacheVariables": {
+                "GSPH_HEADLESS": "ON"
+            }
+        },
+        {
+            "name": "vs2022-shared",
+            "displayName": "VS2022 headless shared-memory Release",
+            "inherits": "vs2022-headless",
+            "cacheVariables": {
+                "GSPH_USE_REGISTER_SMS": "OFF"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "vs2022-release",
+            "configurePreset": "vs2022-release",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "vs2022-headless",
+            "configurePreset": "vs2022-headless",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "vs2022-shared",
+            "configurePreset": "vs2022-shared",
+            "configuration": "Release",
+            "jobs": 8
+        }
+    ]
+}

@@ -10,6 +10,7 @@
 #include <cuda_gl_interop.h>
 
 #include "core/cuda_call_check.h"
+#include "core/runtime_path.h"
 #include "render/particle_vbo_copy.cuh"
 
 namespace sph
@@ -48,7 +49,7 @@ void HybridSystem::initializeGraphics()
 {
     if (headless_mode_) return;
 
-    particle_texture_.loadPNG("assets/ball32.png");
+    particle_texture_.loadPNG(resolveRuntimePath("assets/ball32.png").c_str());
     glGenBuffers(1, &position_vbo_);
     glGenBuffers(1, &color_vbo_);
 
@@ -66,6 +67,17 @@ void HybridSystem::shutdownGraphics()
 {
     waitForGraphicsCopy();
     unregisterGraphicsResources();
+    if (position_vbo_)
+    {
+        glDeleteBuffers(1, &position_vbo_);
+        position_vbo_ = 0;
+    }
+    if (color_vbo_)
+    {
+        glDeleteBuffers(1, &color_vbo_);
+        color_vbo_ = 0;
+    }
+    particle_texture_.release();
 }
 
 void HybridSystem::stageParticleDataForGraphics()

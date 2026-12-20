@@ -69,16 +69,16 @@ void computeDensityHybrid(
     ParticleBufferList buffers, int *compact_indices, int *cell_offsets,
     int *cell_particle_counts, const BlockTask *block_tasks, int sms_task_count,
     const int *device_sms_task_count, const int *device_middle,
-    int sms_task_upper_bound);
+    int sms_task_upper_bound, const int *sms_self_indices = nullptr);
 
 void computeForceHybrid(
     int *micro_cell_offsets, ParticleIdxRange tra_range,
     ParticleBufferList buffers, int *compact_indices, int *cell_offsets,
     int *cell_particle_counts, const BlockTask *block_tasks, int sms_task_count,
     const int *device_sms_task_count, const int *device_middle,
-    int sms_task_upper_bound
+    int sms_task_upper_bound, const int *sms_self_indices = nullptr
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
-    , int cell_count, SameCellForceAccum *same_cell_force_accum
+    , int cell_count = 0, SameCellForceAccum *same_cell_force_accum = nullptr
 #endif
     );
 

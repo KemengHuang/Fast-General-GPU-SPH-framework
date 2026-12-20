@@ -1,5 +1,6 @@
 #include <GL\glew.h>
 #include <GL\freeglut.h>
+#include <cstdio>
 #include <sstream>
 #include <cstring>
 #include <cstdlib>
@@ -11,52 +12,13 @@
 #include "render/app.h"
 #include "render/gui_application.h"
 
-//#pragma comment(lib, "glew32.lib") 
+sph::HybridSystem *sph_system = nullptr;
 
-sph::HybridSystem *sph_system;
-
-Timer *sph_timer;
-char *window_title;
+Timer *sph_timer = nullptr;
 
 Vector4DF	light[2], light_to[2];				// Light stuff
 
 bool screenshot = false;
-
-bool init_cuda(void)
-{
-    int count = 0;
-    int i = 0;
-
-    cudaGetDeviceCount(&count);
-    if (count == 0)
-    {
-        fprintf(stderr, "There is no device.\n");
-        return false;
-    }
-
-    for (i = 0; i < count; i++)
-    {
-        cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, i) == cudaSuccess)
-        {
-            if (prop.major >= 1)
-            {
-                break;
-            }
-        }
-    }
-
-    if (i == count)
-    {
-        fprintf(stderr, "There is no device supporting CUDA.\n");
-        return false;
-    }
-
-    cudaSetDevice(i);
-
-    printf("CUDA initialized.\n");
-    return true;
-}
 
 void draw_box(float ox, float oy, float oz, float width, float height, float length)
 {
@@ -104,7 +66,7 @@ void draw_box(float ox, float oy, float oz, float width, float height, float len
     glEnd();
 }
 
-void init_sph_system()
+void init_sph_system(const std::string &scene_file)
 {
     real_world_origin.x = -40.0f;
     real_world_origin.y = -40.0f;
@@ -114,10 +76,10 @@ void init_sph_system()
     real_world_side.y = 80.0f;
     real_world_side.z = 80.0f;
 
-    sph_system = new sph::HybridSystem(real_world_side, real_world_origin);
+    sph_system = new sph::HybridSystem(
+        real_world_side, real_world_origin, false, scene_file);
 
     sph_timer = new Timer();
-    window_title = (char *)malloc(sizeof(char) * 50);
 }
 
 void init()
@@ -242,8 +204,9 @@ void display_func()
     glutSwapBuffers();
 
     sph_timer->update();
-    memset(window_title, 0, 50);
-    sprintf(window_title, "Hybrid GPU Parallel SPH. FPS: %f", sph_timer->get_fps());
+    char window_title[128];
+    std::snprintf(window_title, sizeof(window_title),
+                  "Hybrid GPU Parallel SPH. FPS: %.2f", sph_timer->get_fps());
     glutSetWindowTitle(window_title);
 }
 
@@ -254,6 +217,8 @@ void idle_func()
 
 void reshape_func(GLint width, GLint height)
 {
+    if (width <= 0) width = 1;
+    if (height <= 0) height = 1;
     window_width = width;
     window_height = height;
 
@@ -261,7 +226,7 @@ void reshape_func(GLint width, GLint height)
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
 
-    gluPerspective(45.0, (float)width / height, 0.1, 500.0);
+    gluPerspective(45.0, static_cast<double>(width) / height, 0.1, 500.0);
 
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
@@ -404,17 +369,21 @@ void motion_func(int x, int y)
     glutPostRedisplay();
 }
 
-int runGuiApplication(int argc, char **argv)
+int runGuiApplication(int argc, char **argv, const std::string &scene_file)
 {
     glutInit(&argc, argv);
+    glutSetOption(GLUT_ACTION_ON_WINDOW_CLOSE,
+                  GLUT_ACTION_GLUTMAINLOOP_RETURNS);
     glutInitDisplayMode(GLUT_DEPTH | GLUT_DOUBLE | GLUT_RGBA);
     glutInitWindowPosition(0, 0);
     glutInitWindowSize(window_width, window_height);
     glutCreateWindow("SPH Fluid 3D");
 
-    if (!init_cuda()) return -1;
+    if (!sph::initializeCudaDevice()) return EXIT_FAILURE;
     init();
-    init_sph_system();
+    init_sph_system(scene_file.empty()
+                        ? std::string(sph::kDefaultSceneFileName)
+                        : scene_file);
     init_ratio();
     glEnable(GL_VERTEX_PROGRAM_POINT_SIZE_NV);
     glEnable(GL_POINT_SPRITE_ARB);
@@ -430,8 +399,12 @@ int runGuiApplication(int argc, char **argv)
     glutMotionFunc(motion_func);
     glutIdleFunc(idle_func);
 
-
     glutMainLoop();
 
-    return 0;
+    delete sph_system;
+    sph_system = nullptr;
+    delete sph_timer;
+    sph_timer = nullptr;
+
+    return EXIT_SUCCESS;
 }

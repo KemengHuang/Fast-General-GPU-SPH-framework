@@ -10,15 +10,18 @@
 
 #include "simulation/sph_hybrid_system.h"
 #include <math.h>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <stdexcept>
 #include <vector>
 
 #include "json/json.h"
 #include "json/reader.h"
 #include "core/cuda_math.cuh"
 #include "core/cuda_call_check.h"
+#include "core/runtime_path.h"
 #include "solver/kernel_dispatch.cuh"
 #include "simulation/sph_marching_cube.h"
 #include "simulation/pcisph_factor.h"
@@ -29,6 +32,35 @@ namespace sph
 
 const char *kDefaultSceneFileName = "assets/scene_default.json";
 const uint kDefaultBufferCapacity = 65536U;
+
+bool initializeCudaDevice()
+{
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0)
+    {
+        std::fprintf(stderr, "There is no CUDA device.\n");
+        return false;
+    }
+
+    for (int device = 0; device < device_count; ++device)
+    {
+        cudaDeviceProp properties{};
+        if (cudaGetDeviceProperties(&properties, device) == cudaSuccess &&
+            properties.major >= 1)
+        {
+            if (cudaSetDevice(device) != cudaSuccess)
+            {
+                std::fprintf(stderr, "Failed to select CUDA device %d.\n", device);
+                return false;
+            }
+            std::printf("CUDA initialized.\n");
+            return true;
+        }
+    }
+
+    std::fprintf(stderr, "There is no supported CUDA device.\n");
+    return false;
+}
 
 namespace {
 
@@ -41,13 +73,16 @@ struct BenchmarkStateChecksum {
 };
 
 BenchmarkStateChecksum computeBenchmarkStateChecksum(
-    float4 *host_positions, const float4 *device_positions, uint particle_count)
+    const float4 *device_positions, uint particle_count)
 {
-    CUDA_SAFE_CALL(cudaMemcpy(host_positions, device_positions,
+    BenchmarkStateChecksum checksum;
+    if (particle_count == 0 || !device_positions) return checksum;
+
+    std::vector<float4> host_positions(particle_count);
+    CUDA_SAFE_CALL(cudaMemcpy(host_positions.data(), device_positions,
                               static_cast<size_t>(particle_count) * sizeof(float4),
                               cudaMemcpyDeviceToHost));
 
-    BenchmarkStateChecksum checksum;
     for (uint i = 0; i < particle_count; ++i)
     {
         const float4 position = host_positions[i];
@@ -68,12 +103,14 @@ BenchmarkStateChecksum computeBenchmarkStateChecksum(
 #define COLORA(r,g,b,a)	( (uint((a)*255.0f)<<24) | (uint((b)*255.0f)<<16) | (uint((g)*255.0f)<<8) | uint((r)*255.0f) )
 bool readSceneFromJsonFile(Scene *out, const std::string &file_name)
 {
-	std::ifstream input(file_name, std::ios::binary);
+	const std::string resolved_path = resolveRuntimePath(file_name);
+	std::ifstream input(resolved_path, std::ios::binary);
 	if (!input.is_open())
 	{
-		std::cout << "can not open " << file_name << std::endl;
+		std::cout << "can not open " << resolved_path << std::endl;
 		return false;
 	}
+	std::cout << "Loading scene: " << resolved_path << std::endl;
 
 	Json::Reader js_reader;
 	Json::Value root;
@@ -101,10 +138,34 @@ bool readSceneFromJsonFile(Scene *out, const std::string &file_name)
 		{
 			out->recomm_nump = root["recomm_nump"].asUInt();
 		}
+		if (root.isMember("kernel"))
+		{
+			out->kernel = root["kernel"].asFloat();
+		}
+		if (root.isMember("time_step"))
+		{
+			out->time_step = root["time_step"].asFloat();
+		}
+		if (root.isMember("rest_density"))
+		{
+			out->rest_density = root["rest_density"].asFloat();
+		}
+		if (root.isMember("gas_constant"))
+		{
+			out->gas_constant = root["gas_constant"].asFloat();
+		}
+		if (root.isMember("viscosity"))
+		{
+			out->viscosity = root["viscosity"].asFloat();
+		}
+		if (root.isMember("wall_damping"))
+		{
+			out->wall_damping = root["wall_damping"].asFloat();
+		}
 		if (root.isMember("fluid_block"))
 		{
 			Json::Value fluid_blocks = root["fluid_block"];
-			for (int i = 0; i < fluid_blocks.size(); ++i)
+			for (Json::ArrayIndex i = 0; i < fluid_blocks.size(); ++i)
 			{
 				float3 begin = make_float3(fluid_blocks[i]["begin_x"].asFloat(),
 					fluid_blocks[i]["begin_y"].asFloat(),
@@ -124,45 +185,64 @@ bool readSceneFromJsonFile(Scene *out, const std::string &file_name)
 
 	return true;
 }
-inline void defaultInitializeSPHSysPara(SystemParameter &sys_para, Scene *scene)
+
+inline void defaultInitializeSPHSysPara(
+    SystemParameter &sys_para, Scene *scene, const std::string &scene_file)
 {
-	
-	if (!readSceneFromJsonFile(scene, kDefaultSceneFileName))
-	{
-		return;
-	}
+    if (!readSceneFromJsonFile(scene, scene_file))
+    {
+        throw std::runtime_error("Failed to load scene file: " + scene_file);
+    }
+    if (scene->kernel <= 0.0f || scene->interval <= 0.0f)
+    {
+        throw std::runtime_error("Scene kernel and interval must be positive: " + scene_file);
+    }
+    if (scene->x <= 0.0f || scene->y <= 0.0f || scene->z <= 0.0f)
+    {
+        float max_x = 1.0f;
+        float max_y = 1.0f;
+        float max_z = 1.0f;
+        for (const auto &block : scene->fluid_blocks)
+        {
+            if (block.second.x + 2.0f * scene->kernel > max_x)
+                max_x = block.second.x + 2.0f * scene->kernel;
+            if (block.second.y + 2.0f * scene->kernel > max_y)
+                max_y = block.second.y + 2.0f * scene->kernel;
+            if (block.second.z + 2.0f * scene->kernel > max_z)
+                max_z = block.second.z + 2.0f * scene->kernel;
+        }
+        if (scene->x <= 0.0f) scene->x = max_x;
+        if (scene->y <= 0.0f) scene->y = max_y;
+        if (scene->z <= 0.0f) scene->z = max_z;
+    }
 
+    sys_para.to = 0.0000005f;
+    sys_para.limita = 0.0005f;
 
-    sys_para.to = 0.0000005;
-    sys_para.limita = 0.0005;
+    sys_para.viscosity1 = scene->viscosity;
+    sys_para.viscosity2 = scene->viscosity;
 
-    sys_para.viscosity1 = 6.5f;
-    sys_para.viscosity2 = 6.5f;
-
-
-    sys_para.kernel = 0.03f;
-    //sys_para.kernel = 0.018f;
-	sys_para.mass = scene->mass;
+    sys_para.kernel = scene->kernel;
+    sys_para.mass = scene->mass;
     sys_para.kernel_2 = sys_para.kernel * sys_para.kernel;
 
-	sys_para.world_size = make_float3(scene->x, scene->y, scene->z);
+    sys_para.world_size = make_float3(scene->x, scene->y, scene->z);
     sys_para.cell_size = sys_para.kernel;
     sys_para.inv_cell_size = 1.0f / sys_para.cell_size;
     sys_para.grid_size = make_ushort3((int)ceil(sys_para.world_size.x / sys_para.cell_size),
-                                   (int)ceil(sys_para.world_size.y / sys_para.cell_size),
-                                   (int)ceil(sys_para.world_size.z / sys_para.cell_size));
+                                      (int)ceil(sys_para.world_size.y / sys_para.cell_size),
+                                      (int)ceil(sys_para.world_size.z / sys_para.cell_size));
 
     sys_para.gravity = make_float3(0.0f, -9.8f, 0.0f);
-    sys_para.wall_damping = -0.5f;
+    sys_para.wall_damping = scene->wall_damping;
 
+    sys_para.rest_density = scene->rest_density;
+    sys_para.rest_density1 = scene->rest_density;
+    sys_para.rest_density2 = scene->rest_density;
 
-    sys_para.rest_density = 1000.0f;
-    sys_para.rest_density1 = 1000.0f;
-    sys_para.rest_density2 = 1000.0f;
-
-    sys_para.gas_constant = 1.0f;
-    sys_para.viscosity = 6.5f;
-    sys_para.time_step = 0.003f;
+    sys_para.gas_constant = scene->gas_constant;
+    sys_para.viscosity = scene->viscosity;
+    sys_para.time_step = scene->time_step;
     sys_para.surface_normal = 0.1f;
     sys_para.surface_coe = 0.2f;
 
@@ -206,7 +286,10 @@ inline void defaultInitializeSPHSysPara(SystemParameter &sys_para, Scene *scene)
 
 /****************************** HybridSystem ******************************/
 
-HybridSystem::HybridSystem(const float3 &real_world_side, const float3 &sim_origin, bool headless)
+HybridSystem::HybridSystem(const float3 &real_world_side,
+                           const float3 &sim_origin,
+                           bool headless,
+                           const std::string &scene_file)
 #if GSPH_HEADLESS
     : headless_mode_(true)
 #else
@@ -216,8 +299,10 @@ HybridSystem::HybridSystem(const float3 &real_world_side, const float3 &sim_orig
 #if GSPH_HEADLESS
     (void)headless;
 #endif
-	Scene scene;
-    defaultInitializeSPHSysPara(sys_para_, &scene);
+    Scene scene;
+    defaultInitializeSPHSysPara(
+        sys_para_, &scene,
+        scene_file.empty() ? std::string(kDefaultSceneFileName) : scene_file);
     sys_para_.sim_ratio = make_float3(real_world_side.x / sys_para_.world_size.x,
                                       real_world_side.y / sys_para_.world_size.y,
                                       real_world_side.z / sys_para_.world_size.z);
@@ -229,10 +314,22 @@ HybridSystem::HybridSystem(const float3 &real_world_side, const float3 &sim_orig
     initializeKernel();
     createPersistentCudaResources();
 
-	initializeScene(kDefaultSceneFileName, scene);
+    initializeScene(scene_file, scene);
 
 #if !GSPH_HEADLESS
     initializeGraphics();
+    if (headless_mode_ || vbo_resources_registered_)
+    {
+        host_buff_.free();
+    }
+    else
+    {
+        // Retain a pinned staging buffer only when CUDA-GL VBO interop is unavailable.
+        host_buff_.free();
+        host_buff_.allocate(buff_capacity_, kBuffTypeHostPinned);
+    }
+#else
+    host_buff_.free();
 #endif
 
     generate_mesh_ = false;
@@ -254,7 +351,6 @@ void HybridSystem::tick()
 {
     if (!is_running_) return;
     tick_timer_.set_start();
-    static int frame_index = 0;
     if (get_detailed_time_ && !tick_events_created_)
     {
         createPersistentCudaResources();
@@ -293,7 +389,7 @@ void HybridSystem::tick()
         arrangement_->getSmsTasks(), arrangement_->getSmsTaskCount(),
         arrangement_->getDeviceSmsTaskCount(),
         arrangement_->getDeviceTraParticleCount(),
-        sms_task_upper_bound);
+        sms_task_upper_bound, arrangement_->getSmsSelfIndices());
     if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[2]));
 
     computeForceHybrid(
@@ -302,7 +398,7 @@ void HybridSystem::tick()
         arrangement_->getSmsTasks(), arrangement_->getSmsTaskCount(),
         arrangement_->getDeviceSmsTaskCount(),
         arrangement_->getDeviceTraParticleCount(),
-        sms_task_upper_bound
+        sms_task_upper_bound, arrangement_->getSmsSelfIndices()
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
         , arrangement_->getNumC(),
         arrangement_->getSameCellForceAccum()
@@ -331,11 +427,8 @@ void HybridSystem::tick()
         CUDA_SAFE_CALL(cudaEventElapsedTime(&force_time_, tick_events_[2], tick_events_[3]));
         CUDA_SAFE_CALL(cudaEventElapsedTime(&total_time_, tick_events_[0], tick_events_[4]));
     }
-    ++frame_index;
-    loop = frame_index;
-    if (loop > 640) {
-  //      exit(0);
-    }
+    ++frame_index_;
+    loop = frame_index_;
 }
 
 void HybridSystem::runBenchmark(int frames)
@@ -388,7 +481,6 @@ void HybridSystem::runBenchmark(int frames)
 
     // The copy and reduction happen after the measured interval.
     const BenchmarkStateChecksum checksum = computeBenchmarkStateChecksum(
-        host_buff_.get_buff_list().position_d,
         device_buff_.get_buff_list().position_d, nump_);
     const int sms_task_count = arrangement_->getSmsTaskCount();
     const SmsTaskPairStats sms_pair_stats =
@@ -462,14 +554,17 @@ void HybridSystem::initializeScene(const std::string &file_name, Scene scene)
             }
         }
     }
+    if (nump_ == 0)
+    {
+        throw std::runtime_error("Scene generated 0 particles: " + file_name);
+    }
     BuffInit(device_buff_.get_buff_list(), nump_);
     std::cout << "Number of particles: " << nump_ << std::endl;
 
     host_buff_.transfer(device_buff_, 0, nump_, cudaMemcpyHostToDevice);
 
-    //arrangement_.reset(new Arrangement(device_buff_, device_buff_temp_, nump_, sys_para_.inv_cell_size, sys_para_.grid_size));
-    arrangement_ = //new Arrangement(device_buff_, device_buff_temp_, nump_, buff_capacity_, sys_para_.inv_cell_size, sys_para_.grid_size);
-        new Arrangement(device_buff_, device_buff_temp_,  nump_, buff_capacity_, sys_para_.inv_cell_size, sys_para_.grid_size);
+    arrangement_ =
+        new Arrangement(device_buff_, device_buff_temp_, nump_, buff_capacity_, sys_para_.inv_cell_size, sys_para_.grid_size);
 }
 
 
@@ -569,7 +664,10 @@ uint HybridSystem::getNumParticles()
 
 float3 HybridSystem::getPosition(unsigned int idx)
 {
-    //return host_buff_.position[idx] * sys_para_.sim_ratio + sys_para_.sim_origin;
+    if (!host_buff_.get_buff_list().final_position || idx >= nump_)
+    {
+        return make_float3(0.0f, 0.0f, 0.0f);
+    }
     return host_buff_.get_buff_list().final_position[idx];
 }
 
@@ -594,16 +692,21 @@ void HybridSystem::resetBuffer(uint nump)
 
     if (0 == nump) return;
 
-    
     device_buff_.allocate(nump, kBuffTypeDevice);
-    host_buff_.allocate(nump, kBuffTypeHostPinned);
+    host_buff_.allocate(nump, kBuffTypeHostPageable);
     device_buff_temp_.allocateSubBuffer(&device_buff_);
 }
 void HybridSystem::addParticle(float3 position, float3 velocity, int colortype)
 {
+    (void)colortype;
+    if (host_buff_.get_type() == kBuffTypeNone)
+    {
+        host_buff_.allocate(buff_capacity_ > 0 ? buff_capacity_ : kDefaultBufferCapacity,
+                            kBuffTypeHostPageable);
+    }
     if (nump_ + 1 > buff_capacity_)
     {
-        buff_capacity_ *= 2;
+        buff_capacity_ = buff_capacity_ > 0 ? buff_capacity_ * 2 : kDefaultBufferCapacity;
         host_buff_.reallocate(buff_capacity_);
         device_buff_.reallocate(buff_capacity_);
         device_buff_temp_.reallocate(buff_capacity_);
@@ -615,37 +718,57 @@ void HybridSystem::addParticle(float3 position, float3 velocity, int colortype)
     pos_d.z = position.z;
     pos_d.w = 0;
 
-    host_buff_.get_buff_list().position_d[nump_] = pos_d;
-    host_buff_.get_buff_list().velocity[nump_] = velocity;
-//    host_buff_.get_buff_list().acceleration[nump_] = make_float3(0.0f, 0.0f, 0.0f);
-//    host_buff_.get_buff_list().evaluated_velocity[nump_] = make_float3(0.0f, 0.0f, 0.0f);
-//    host_buff_.get_buff_list().density[nump_] = 0.0f;
-//    host_buff_.get_buff_list().pressure[nump_] = 0.0f;
-    host_buff_.get_buff_list().final_position[nump_] = position * sys_para_.sim_ratio + sys_para_.sim_origin;
-
-    float3 color = make_float3(0.6f, 0.6f, 0.6f);
-    
-    host_buff_.get_buff_list().color[nump_] = COLORA(color.x, color.y, color.z, 1);
+    ParticleBufferList &host_list = host_buff_.get_buff_list();
+    host_list.position_d[nump_] = pos_d;
+    host_list.velocity[nump_] = velocity;
+    if (host_list.final_position)
+    {
+        host_list.final_position[nump_] =
+            position * sys_para_.sim_ratio + sys_para_.sim_origin;
+    }
+    if (host_list.color)
+    {
+        const float3 color = make_float3(0.6f, 0.6f, 0.6f);
+        host_list.color[nump_] = COLORA(color.x, color.y, color.z, 1);
+    }
     ++nump_;
 }
 void HybridSystem::addParticle2(float3 position, float3 velocity, condition phase, float temperature)
 {
+    (void)temperature;
+    if (host_buff_.get_type() == kBuffTypeNone)
+    {
+        host_buff_.allocate(buff_capacity_ > 0 ? buff_capacity_ : kDefaultBufferCapacity,
+                            kBuffTypeHostPageable);
+    }
     if (nump_ + 1 > buff_capacity_)
     {
-        buff_capacity_ *= 2;
+        buff_capacity_ = buff_capacity_ > 0 ? buff_capacity_ * 2 : kDefaultBufferCapacity;
         host_buff_.reallocate(buff_capacity_);
         device_buff_.reallocate(buff_capacity_);
         device_buff_temp_.reallocate(buff_capacity_);
     }
 
-//    host_buff_.get_buff_list().position[nump_] = position;
-    host_buff_.get_buff_list().velocity[nump_] = velocity;
-    host_buff_.get_buff_list().final_position[nump_] = position * sys_para_.sim_ratio + sys_para_.sim_origin;
-
-    float3 color = make_float3(0.0f, 0.0f, 1.0f);
-    host_buff_.get_buff_list().color[nump_] = COLORA(color.x, color.y, color.z, 1);
-
-    if (phase == FLUID) host_buff_.get_buff_list().color[nump_] = COLORA((position.y / 3) + 0.2, (position.y / 3) + 0.2, (position.y / 3) + 0.2, 1);//COLORA(0.1, 0.6, 0.8, 1);
+    ParticleBufferList &host_list = host_buff_.get_buff_list();
+    host_list.position_d[nump_] = make_float4(position.x, position.y, position.z, 0.0f);
+    host_list.velocity[nump_] = velocity;
+    if (host_list.final_position)
+    {
+        host_list.final_position[nump_] =
+            position * sys_para_.sim_ratio + sys_para_.sim_origin;
+    }
+    if (host_list.color)
+    {
+        float3 color = make_float3(0.0f, 0.0f, 1.0f);
+        host_list.color[nump_] = COLORA(color.x, color.y, color.z, 1);
+        if (phase == FLUID)
+        {
+            host_list.color[nump_] = COLORA(
+                (position.y / 3.0f) + 0.2f,
+                (position.y / 3.0f) + 0.2f,
+                (position.y / 3.0f) + 0.2f, 1.0f);
+        }
+    }
 
     ++nump_;
 }

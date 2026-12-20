@@ -24,7 +24,20 @@ public:
     PNGTexture(const PNGTexture&) = delete;
     PNGTexture& operator=(const PNGTexture&) = delete;
     ~PNGTexture(){
-        if (data_) free(data_);
+        release();
+    }
+
+    void release(){
+        if (texture_)
+        {
+            glDeleteTextures(1, &texture_);
+            texture_ = 0;
+        }
+        if (data_)
+        {
+            free(data_);
+            data_ = nullptr;
+        }
     }
 
     bool loadPNG(const char *path){
@@ -32,7 +45,7 @@ public:
         unsigned int w, h;
 
         unsigned error = lodepng::decode(out, w, h, path);
-        if (error)
+        if (error || out.empty())
         {
             printf("can not decode %s\n", path);
             return false;
@@ -45,9 +58,13 @@ public:
 
         if (data_) free(data_);
         data_ = (unsigned int*)malloc(size_);
-        memcpy(data_, &out[0], size_);
+        if (!data_) return false;
+        memcpy(data_, out.data(), size_);
 
         updateTexture();
+
+        free(data_);
+        data_ = nullptr;
 
         return true;
     }
