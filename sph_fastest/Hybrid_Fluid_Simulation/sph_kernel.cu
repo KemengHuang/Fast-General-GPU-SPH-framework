@@ -18,6 +18,13 @@ const int kDefaultNumThreadSMS2 = 64;
 const int kDefaultNumThreadTRA = 128;
 const int kNumberNeighborCells = 27;
 
+// Explicit opt-out reproduces the historical integer-division bug.
+#if !defined(GSPH_OLD_MATCH_SURFACE) || GSPH_OLD_MATCH_SURFACE
+constexpr float kOldSurfaceWeight = 0.75f;
+#else
+constexpr float kOldSurfaceWeight = 3 / 4;
+#endif
+
 __constant__ SystemParameter kDevSysPara;
 
 __device__ __host__
@@ -135,7 +142,7 @@ inline void knComputeCellForceSMS64(const int& isSame, float3 *pres_kn, float3 *
         float temp = V * powf_2(kDevSysPara.kernel_2 - dis_2);
         self_data->grad_color += rel_pos * temp;
         self_data->lplc_color += V * (kDevSysPara.kernel_2 - dis_2) *
-            (dis_2 - 3 / 4 * (kDevSysPara.kernel_2 - dis_2));
+            (dis_2 - kOldSurfaceWeight * (kDevSysPara.kernel_2 - dis_2));
     }
 }
 __device__
@@ -172,230 +179,103 @@ inline void knComputeCellForceSMS(float3 *pres_kn, float3 *vis_kn, SimForSharedD
         float temp = V * powf_2(kDevSysPara.kernel_2 - dis_2);
         self_data->grad_color += rel_pos * temp;
         self_data->lplc_color += V * (kDevSysPara.kernel_2 - dis_2) *
-            (dis_2 - 3 / 4 * (kDevSysPara.kernel_2 - dis_2));
+            (dis_2 - kOldSurfaceWeight * (kDevSysPara.kernel_2 - dis_2));
     }
 }
 //sf 计算density
-__global__ //__launch_bounds__(kDefaultNumThreadSMS, kDefulatMinBlocksSMS)
+// Standalone SMS receives coarse offsets only. One warp owns one task and
+// stages each row independently, including for an odd final task.
+__global__
 void knComputeDensitySMS(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task)
 {
-    BlockTask bt = block_task[blockIdx.x];
+    const BlockTask bt = block_task[blockIdx.x];
+    const int cell_id = bt.cellid;
+    const ushort3 grid = kDevSysPara.grid_size;
+    if (cell_id < 0 || cell_id >= grid.x * grid.y * grid.z ||
+        bt.p_offset < 0 || bt.p_offset >= cell_num[cell_id]) return;
 
-	int cell_id;// = CellPos2CellIdx(bt.cell_pos, kDevSysPara.grid_size);
-
-    register int self_idx = cell_offset[cell_id] + bt.p_offset + threadIdx.x; //__mul24(bt.sub_idx, blockDim.x) + threadIdx.x;
-
-    register int temp_cell_end = cell_offset[cell_id] + cell_num[cell_id];
-
-
-    register float total_density = 0.0f;
-    register CDAPData data;
-
-    if (self_idx < temp_cell_end)   // initialize self data
+    const bool active = threadIdx.x < cell_num[cell_id] - bt.p_offset;
+    const int self_idx = cell_offset[cell_id] + bt.p_offset + threadIdx.x;
+    CDAPData data{};
+    if (active)
     {
         data.pos = buff_list.position_d[self_idx];
+        data.pos.w = 0.0f;
     }
+
     __shared__ SimDenSharedData sdata;
-//    sdata.initialize(cell_offset, cell_num, bt.cell_pos, kDevSysPara.grid_size);
+    sdata.initialize(cell_offset, cell_num, CellIdx2CellPos(cell_id, grid), grid);
     while (true)
     {
-        int r = sdata.read32Data(buff_list);
-
-        if (0 == r) break;  // neighbor cells read complete
-        __syncthreads();
-        if (self_idx < temp_cell_end)
-        {
-            knComputeCellDensitySMS(&sdata, &data, r);
-        }
+        const int count = sdata.read32Data(buff_list);
+        if (!count) break;
+        __syncwarp();
+        if (active) knComputeCellDensitySMS(&sdata, &data, count);
+        __syncwarp();
     }
-    if (self_idx < temp_cell_end)
-    {
-        data.pos.w *= kDevSysPara.mass * kDevSysPara.poly6_value;
-        data.pos.w += kDevSysPara.self_density;
-        buff_list.position_d[self_idx].w = data.pos.w < kFloatSmall ? kDevSysPara.rest_density : data.pos.w;
-        buff_list.pressure[self_idx] = (powf_7(__fdividef(data.pos.w, kDevSysPara.rest_density)) - 1) * kDevSysPara.gas_constant;
-    }
+    if (!active) return;
+    data.pos.w *= kDevSysPara.mass * kDevSysPara.poly6_value;
+    data.pos.w += kDevSysPara.self_density;
+    buff_list.position_d[self_idx].w = data.pos.w < kFloatSmall ? kDevSysPara.rest_density : data.pos.w;
+    buff_list.evaluated_velocity[self_idx].w =
+        (powf_7(__fdividef(data.pos.w, kDevSysPara.rest_density)) - 1) * kDevSysPara.gas_constant;
 }
-__global__ //__launch_bounds__(kDefaultNumThreadSMS, kDefulatMinBlocksSMS)
-void knComputeDensitySMS64(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task)
-{
-    int t = blockIdx.x;// -bt_offset;
-    int n = 2 * t + threadIdx.x / 32;
-    BlockTask bt = block_task[n];
-	int isSame = bt.isSame;
-	int cell_id;// = CellPos2CellIdx(bt.cell_pos, kDevSysPara.grid_size);
 
-    register int self_idx = cell_offset[cell_id] + bt.p_offset + threadIdx.x % 32; //__mul24(bt.sub_idx, blockDim.x) + threadIdx.x;
-
-    register int temp_cell_end = cell_offset[cell_id] + cell_num[cell_id];
-
-
-    register float total_density = 0.0f;
-    register CDAPData data;
-
-    if (self_idx < temp_cell_end)   // initialize self data
-    {
-        data.pos = tex1Dfetch(texRef, self_idx);
-    //    data.pos =buff_list.position_d[self_idx];
-        data.pos.w = 0;
-    }
-    __shared__ SimDenSharedData128 sdata;
-//    sdata.initialize(bt.xxi, bt.xxx, nullptr, isSame, cell_offset, cell_num, bt.cell_pos, kDevSysPara.grid_size);
-    while (true)
-    {
-		int r;// = sdata.read32Data(isSame, buff_list);
-
-        if (0 == r) break;  // neighbor cells read complete
-        __syncthreads();
-        if (self_idx < temp_cell_end)
-        {
-            knComputeCellDensitySMS64(isSame, &sdata, &data, r);
-        }
-    }
-    if (self_idx < temp_cell_end)
-    {
-        data.pos.w *= kDevSysPara.mass * kDevSysPara.poly6_value;
-        data.pos.w += kDevSysPara.self_density;
-        buff_list.position_d[self_idx].w = data.pos.w < kFloatSmall ? kDevSysPara.rest_density : data.pos.w;
-        buff_list.evaluated_velocity[self_idx].w = (powf_7(__fdividef(data.pos.w, kDevSysPara.rest_density)) - 1) * kDevSysPara.gas_constant;
-    }
-}
-__global__ //__launch_bounds__(kDefaultNumThreadSMS, kDefulatMinBlocksSMS)
+__global__
 void knComputeForceSMS(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task)
 {
-    BlockTask bt = block_task[blockIdx.x];
+    const BlockTask bt = block_task[blockIdx.x];
+    const int cell_id = bt.cellid;
+    const ushort3 grid = kDevSysPara.grid_size;
+    if (cell_id < 0 || cell_id >= grid.x * grid.y * grid.z ||
+        bt.p_offset < 0 || bt.p_offset >= cell_num[cell_id]) return;
 
-	int cell_id;// = CellPos2CellIdx(bt.cell_pos, kDevSysPara.grid_size);
-
-    register int self_idx = cell_offset[cell_id] + bt.p_offset + threadIdx.x; //__mul24(bt.sub_idx, blockDim.x) + threadIdx.x;
-
-    register int temp_cell_end = cell_offset[cell_id] + cell_num[cell_id];
-
-    register float3 pres_kn = make_float3(0.0f, 0.0f, 0.0f);
-    register float3 vis_kn = make_float3(0.0f, 0.0f, 0.0f);
-    register CFData self_data;
-
-    if (self_idx < temp_cell_end)   // init self data
+    const bool active = threadIdx.x < cell_num[cell_id] - bt.p_offset;
+    const int self_idx = cell_offset[cell_id] + bt.p_offset + threadIdx.x;
+    float3 pres_kn = make_float3(0.0f, 0.0f, 0.0f);
+    float3 vis_kn = make_float3(0.0f, 0.0f, 0.0f);
+    CFData self_data{};
+    if (active)
     {
         self_data.pos = buff_list.position_d[self_idx];
         self_data.ev = buff_list.evaluated_velocity[self_idx];
-        //        self_data.pres = buff_list.pressure[self_idx];
-        self_data.grad_color = make_float3(0.0f, 0.0f, 0.0f);
-        self_data.lplc_color = 0.0f;
     }
-
 
     __shared__ SimForSharedData sdata;
-  //  sdata.initialize(cell_offset, cell_num, bt.cell_pos, kDevSysPara.grid_size);
+    sdata.initialize(cell_offset, cell_num, CellIdx2CellPos(cell_id, grid), grid);
     while (true)
     {
-        int r = sdata.read32Data(buff_list);
-
-        if (0 == r) break;  // neighbor cells read complete
-        __syncthreads();
-        if (self_idx < temp_cell_end)
-        {
-            knComputeCellForceSMS(&pres_kn, &vis_kn, &sdata, &self_data, r);
-        }
+        const int count = sdata.read32Data(buff_list);
+        if (!count) break;
+        __syncwarp();
+        if (active) knComputeCellForceSMS(&pres_kn, &vis_kn, &sdata, &self_data, count);
+        __syncwarp();
     }
-    if (self_idx < temp_cell_end)
+    if (!active) return;
+    float3 total_force = pres_kn * kDevSysPara.spiky_value / 2 + vis_kn * kDevSysPara.viscosity * kDevSysPara.visco_value;
+
+    self_data.grad_color *= kDevSysPara.grad_poly6 * kDevSysPara.mass;
+    self_data.lplc_color *= kDevSysPara.lplc_poly6 * kDevSysPara.mass;
+
+    self_data.lplc_color = __fdividef(self_data.lplc_color, buff_list.position_d[self_idx].w);
+    float sur_nor = sqrtf(self_data.grad_color.x * self_data.grad_color.x +
+                          self_data.grad_color.y * self_data.grad_color.y +
+                          self_data.grad_color.z * self_data.grad_color.z);
+
+    float3 force;
+    if (sur_nor > kDevSysPara.surface_normal)
     {
-        register float3 total_force = pres_kn * kDevSysPara.spiky_value / 2 + vis_kn * kDevSysPara.viscosity * kDevSysPara.visco_value;
-
-        self_data.grad_color *= kDevSysPara.grad_poly6 * kDevSysPara.mass;
-        self_data.lplc_color *= kDevSysPara.lplc_poly6 * kDevSysPara.mass;
-
-        self_data.lplc_color = __fdividef(self_data.lplc_color, buff_list.position_d[self_idx].w);
-        float sur_nor = sqrtf(self_data.grad_color.x * self_data.grad_color.x +
-                              self_data.grad_color.y * self_data.grad_color.y +
-                              self_data.grad_color.z * self_data.grad_color.z);
-        // buff_list.surface_normal_vector[self_idx] = sur_nor;
-
-        float3 force;
-        //force = self_data.grad_color * kDevSysPara.surface_coe * self_data.lplc_color / sur_nor;
-        if (sur_nor > kDevSysPara.surface_normal)
-        {
-            force = self_data.grad_color * kDevSysPara.surface_coe * self_data.lplc_color / sur_nor;
-        }
-        else
-        {
-            force = make_float3(0.0f, 0.0f, 0.0f);
-        }
-
-        total_force *= kDevSysPara.mass;
-        buff_list.acceleration[self_idx] = total_force + force;
+        force = self_data.grad_color * kDevSysPara.surface_coe * self_data.lplc_color / sur_nor;
     }
+    else
+    {
+        force = make_float3(0.0f, 0.0f, 0.0f);
+    }
+
+    total_force *= kDevSysPara.mass;
+    buff_list.acceleration[self_idx] = total_force + force;
 }
-__global__ //__launch_bounds__(kDefaultNumThreadSMS, kDefulatMinBlocksSMS)
-void knComputeForceSMS64(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task)
-{
-    int t = blockIdx.x;// -bt_offset;
-    int n = 2 * t + threadIdx.x / 32;
-    BlockTask bt = block_task[n];
-	int isSame = bt.isSame;
-	int cell_id;// = CellPos2CellIdx(bt.cell_pos, kDevSysPara.grid_size);
 
-    register int self_idx = cell_offset[cell_id] + bt.p_offset + threadIdx.x % 32; //__mul24(bt.sub_idx, blockDim.x) + threadIdx.x;
-
-    register int temp_cell_end = cell_offset[cell_id] + cell_num[cell_id];
-
-    register float3 pres_kn = make_float3(0.0f, 0.0f, 0.0f);
-    register float3 vis_kn = make_float3(0.0f, 0.0f, 0.0f);
-    register CFData self_data;
-
-    if (self_idx < temp_cell_end)   // init self data
-    {
-        self_data.pos = tex1Dfetch(texRef, self_idx);
-     //   self_data.pos = buff_list.position_d[self_idx];
-        self_data.ev = tex1Dfetch(texRefe, self_idx);
-   //     self_data.ev = buff_list.evaluated_velocity[self_idx];
-
-        self_data.grad_color = make_float3(0.0f, 0.0f, 0.0f);
-        self_data.lplc_color = 0.0f;
-    }
-
-
-    __shared__ SimForSharedData128 sdata;
-//	sdata.initialize(bt.xxi, bt.xxx, nullptr, isSame, cell_offset, cell_num, bt.cell_pos, kDevSysPara.grid_size);
-    while (true)
-    {
-		int r;// = sdata.read32Data(isSame, buff_list);
-
-        if (0 == r) break;  // neighbor cells read complete
-        __syncthreads();
-        if (self_idx < temp_cell_end)
-        {
-            knComputeCellForceSMS64(isSame, &pres_kn, &vis_kn, &sdata, &self_data, r);
-        }
-    }
-    if (self_idx < temp_cell_end)
-    {
-        register float3 total_force = pres_kn * kDevSysPara.spiky_value / 2 + vis_kn * kDevSysPara.viscosity * kDevSysPara.visco_value;
-
-        self_data.grad_color *= kDevSysPara.grad_poly6 * kDevSysPara.mass;
-        self_data.lplc_color *= kDevSysPara.lplc_poly6 * kDevSysPara.mass;
-
-        self_data.lplc_color = __fdividef(self_data.lplc_color, buff_list.position_d[self_idx].w);
-        float sur_nor = sqrtf(self_data.grad_color.x * self_data.grad_color.x +
-                              self_data.grad_color.y * self_data.grad_color.y +
-                              self_data.grad_color.z * self_data.grad_color.z);
-        // buff_list.surface_normal_vector[self_idx] = sur_nor;
-
-        float3 force;
-        //force = self_data.grad_color * kDevSysPara.surface_coe * self_data.lplc_color / sur_nor;
-        if (sur_nor > kDevSysPara.surface_normal)
-        {
-            force = self_data.grad_color * kDevSysPara.surface_coe * self_data.lplc_color / sur_nor;
-        }
-        else
-        {
-            force = make_float3(0.0f, 0.0f, 0.0f);
-        }
-
-        total_force *= kDevSysPara.mass;
-        buff_list.acceleration[self_idx] = total_force + force;
-    }
-}
 //sf 计算 force 一个cell
 __device__
 inline void knComputeCellOtherForceSMS(float3 *boundary_force, float3 *vis_kn, pmfCdapSharedData *sdata, CFData *self_data, int read_num)
@@ -582,8 +462,8 @@ void knIntegrateVelocitySimWave(ParticleBufferList buff_list, unsigned int nump,
 
     if (idx >= nump) return;
 
-    register float4 position = tex1Dfetch(texRef, idx);
-    register float4 eval_vel = tex1Dfetch(texRefe, idx);
+    register float4 position = buff_list.position_d[idx];
+    register float4 eval_vel = buff_list.evaluated_velocity[idx];
     float3 t_velocity = buff_list.velocity[idx];
     float3 accelerate = buff_list.acceleration[idx];// / t_position.w + kDevSysPara.gravity;
     float diff, speed;
@@ -689,8 +569,8 @@ void knIntegrateVelocitySim(ParticleBufferList buff_list, unsigned int nump)
 
 	if (idx >= nump) return;
 
-	register float4 t_position = tex1Dfetch(texRef, idx);
-	register float4 eval_vel = tex1Dfetch(texRefe, idx);
+	register float4 t_position = buff_list.position_d[idx];
+	register float4 eval_vel = buff_list.evaluated_velocity[idx];
 
 	//       register float4 t_position = buff_list.position_d[idx];
 	//       register float4 eval_vel = buff_list.evaluated_velocity[idx];
@@ -759,8 +639,8 @@ void knIntegrateVelocityE(ParticleBufferList buff_list, unsigned int nump)
 
 	if (idx >= nump) return;
 
-	register float4 t_position = tex1Dfetch(texRef, idx);
-	register float4 eval_vel = tex1Dfetch(texRefe, idx);
+	register float4 t_position = buff_list.position_d[idx];
+	register float4 eval_vel = buff_list.evaluated_velocity[idx];
 
 	//       register float4 t_position = buff_list.position_d[idx];
 	//       register float4 eval_vel = buff_list.evaluated_velocity[idx];
@@ -850,7 +730,9 @@ void knIntegrateVelocityE(ParticleBufferList buff_list, unsigned int nump)
 	buff_list.position_d[idx] = position;
 	buff_list.velocity[idx] = t_velocity;
 	buff_list.evaluated_velocity[idx] = floathalf4add3(t_velocity, buff_list.evaluated_velocity[idx]);
+#if !GSPH_HEADLESS
 	buff_list.final_position[idx] = float4m3(kDevSysPara.sim_ratio, position) + kDevSysPara.sim_origin;
+#endif
 }
 __global__
 void knIntegrateVelocity(ParticleBufferList buff_list, unsigned int nump)
@@ -1102,7 +984,6 @@ cudaEvent_t sms_force_event;
 void transSysParaToDevice(const SystemParameter *host_para)
 {
     CUDA_SAFE_CALL(cudaMemcpyToSymbol(kDevSysPara, host_para, sizeof(SystemParameter)));
-    printf("testing self_density %f\n", kDevSysPara.mass);
 }
 
 void initializeKernel()
@@ -1122,16 +1003,7 @@ void releaseKernel()
 //sf host计算density的总函数
 void computeDensitySMS64(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task, int num_block)
 {
-    if (num_block <= 0) return;
-    int num_blocks = ceil_int(num_block, 2);
-    int num_thread = 64;
-
-    cudaBindTexture(0, texRef, buff_list.position_d);
-
-    knComputeDensitySMS64 << <num_blocks, num_thread >> >(buff_list, cell_offset, cell_num, block_task);
-
-    cudaUnbindTexture(texRef);
-
+    computeDensitySMS(buff_list, cell_offset, cell_num, block_task, num_block);
 }
 
 void computeDensitySMS(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task, int num_block)
@@ -1157,7 +1029,7 @@ void knComputeCellDensityTRA(ParticleBufferList &buff_list, CDAPData *self_data,
 
     for (size_t i = start_idx; i < end_idx; ++i)
     {
-        float4 neighbor_pos = tex1Dfetch(texRef, i);
+        float4 neighbor_pos = buff_list.position_d[i];
         //      float4 neighbor_pos = buff_list.position_d[i];
 
 
@@ -1178,7 +1050,7 @@ void knComputeCellDensityTRA9(ParticleBufferList &buff_list, CDAPData *self_data
     int end_idx = cell_offset + cell_num;
     for (size_t i = cell_offset; i < end_idx; ++i)
     {
-        float4 neighbor_pos = tex1Dfetch(texRef, i);
+        float4 neighbor_pos = buff_list.position_d[i];
       //  float4 neighbor_pos = buff_list.position_d[i];
 
 
@@ -1227,13 +1099,13 @@ void knComputeDensityTRA(ParticleBufferList buff_list, int *cell_offset, int *ce
     if (self_idx >= range.end) return;
 
     register CDAPData self_data;
-    self_data.pos = tex1Dfetch(texRef, self_idx);
+    self_data.pos = buff_list.position_d[self_idx];
     //    self_data.pos = buff_list.position_d[self_idx];
 
     self_data.pos.w = 0;
 
 
-    ushort3 cell_pos = ParticlePos2CellPos(self_data.pos, kDevSysPara.cell_size);
+    ushort3 cell_pos = ParticlePos2CellPos(self_data.pos, kDevSysPara.cell_size, kDevSysPara.grid_size);
 
     register ushort3 grid_size = kDevSysPara.grid_size;
     register int cell_offset_;
@@ -1297,9 +1169,7 @@ void computeDensityTRA(ParticleBufferList buff_list, ParticleIdxRange range, int
     int num_thread = kDefaultNumThreadTRA;
     int num_block = ceil_int(total_thread, num_thread);
 
-    cudaBindTexture(0, texRef, buff_list.position_d);
     knComputeDensityTRA << <num_block, num_thread >> >(buff_list, cell_offset, cell_num, range);
-    cudaUnbindTexture(texRef);
 }
 
 
@@ -1332,8 +1202,8 @@ void knComputeCellForceTRA(float3 *pres_kn, float3 *vis_kn, ParticleBufferList &
 
     for (size_t i = start_idx; i < end_idx; ++i)
     {
-             register float4 neighbor_pos = tex1Dfetch(texRef, i);
-             register float4 neighbor_ev = tex1Dfetch(texRefe, i);
+             register float4 neighbor_pos = buff_list.position_d[i];
+             register float4 neighbor_ev = buff_list.evaluated_velocity[i];
 
    //     register float4 neighbor_pos = buff_list.position_d[i];
    //     register float4 neighbor_ev = buff_list.evaluated_velocity[i];
@@ -1367,7 +1237,7 @@ void knComputeCellForceTRA(float3 *pres_kn, float3 *vis_kn, ParticleBufferList &
         float temp = V * powf_2(kDevSysPara.kernel_2 - dis_2);
         self_data->grad_color += rel_pos * temp;
         self_data->lplc_color += V * (kDevSysPara.kernel_2 - dis_2) *
-            (dis_2 - 3 / 4 * (kDevSysPara.kernel_2 - dis_2));
+            (dis_2 - kOldSurfaceWeight * (kDevSysPara.kernel_2 - dis_2));
     }
 
     // return total_force;
@@ -1380,8 +1250,8 @@ void knComputeCellForceTRA9(float3 *pres_kn, float3 *vis_kn, ParticleBufferList 
     int end_idx = cell_offset + cell_num;
     for (size_t i = cell_offset; i < end_idx; ++i)
     {
-             register float4 neighbor_pos = tex1Dfetch(texRef, i);
-             register float4 neighbor_ev = tex1Dfetch(texRefe, i);
+             register float4 neighbor_pos = buff_list.position_d[i];
+             register float4 neighbor_ev = buff_list.evaluated_velocity[i];
 
    //     register float4 neighbor_pos = buff_list.position_d[i];
    //     register float4 neighbor_ev = buff_list.evaluated_velocity[i];
@@ -1406,7 +1276,7 @@ void knComputeCellForceTRA9(float3 *pres_kn, float3 *vis_kn, ParticleBufferList 
         float temp = V * powf_2(kDevSysPara.kernel_2 - dis_2);
         self_data->grad_color += rel_pos * temp;
         self_data->lplc_color += V * (kDevSysPara.kernel_2 - dis_2) *
-            (dis_2 - 3 / 4 * (kDevSysPara.kernel_2 - dis_2));
+            (dis_2 - kOldSurfaceWeight * (kDevSysPara.kernel_2 - dis_2));
     }
 
     // return total_force;
@@ -1438,8 +1308,8 @@ void knComputeForceTRA(ParticleBufferList buff_list, int *cell_offset, int *cell
     if (self_idx >= range.end) return;
 
     register CFData self_data;
-    self_data.pos = tex1Dfetch(texRef, self_idx);
-    self_data.ev = tex1Dfetch(texRefe, self_idx);
+    self_data.pos = buff_list.position_d[self_idx];
+    self_data.ev = buff_list.evaluated_velocity[self_idx];
 
     //    self_data.pos = buff_list.position_d[self_idx];
     //    self_data.ev = buff_list.evaluated_velocity[self_idx];
@@ -1449,7 +1319,7 @@ void knComputeForceTRA(ParticleBufferList buff_list, int *cell_offset, int *cell
     self_data.lplc_color = 0.0f;
 
 
-    ushort3 cell_pos = ParticlePos2CellPos(self_data.pos, kDevSysPara.cell_size);
+    ushort3 cell_pos = ParticlePos2CellPos(self_data.pos, kDevSysPara.cell_size, kDevSysPara.grid_size);
 
     //float3 total_force = make_float3(0.0f, 0.0f, 0.0f);
     register float3 pres_kn = make_float3(0.0f, 0.0f, 0.0f);
@@ -1556,8 +1426,6 @@ void computeForceTRA(ParticleBufferList buff_list, ParticleIdxRange range, int *
     int num_thread = kDefaultNumThreadTRA;
     int num_block = ceil_int(total_thread, num_thread);
 
-    cudaBindTexture(0, texRef, buff_list.position_d);
-    cudaBindTexture(0, texRefe, buff_list.evaluated_velocity);
     knComputeForceTRA << <num_block, num_thread >> >(buff_list, cell_offset, cell_num, range);
 
 }
@@ -1590,14 +1458,7 @@ void computeAccelTRA(ParticleBufferList buff_list, ParticleIdxRange range, int *
 
 void computeForceSMS64(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task, int num_block)
 {
-    if (num_block <= 0) return;
-    int num_blocks = ceil_int(num_block, 2);
-    int num_thread = 64;
-    cudaBindTexture(0, texRef, buff_list.position_d);
-    cudaBindTexture(0, texRefe, buff_list.evaluated_velocity);
-  
-    knComputeForceSMS64 << <num_blocks, num_thread >> >(buff_list, cell_offset, cell_num, block_task);
-  
+    computeForceSMS(buff_list, cell_offset, cell_num, block_task, num_block);
 }
 
 void computeForceSMS(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task, int num_block)
@@ -1709,10 +1570,10 @@ void kncomputeDensityHybrid128n(int *cell_offset_M, ParticleIdxRange range, Part
         self_idx = cindex[self_idx];
 
         register CDAPData self_data;
-        self_data.pos = tex1Dfetch(texRef, self_idx);
+        self_data.pos = buff_list.position_d[self_idx];
   //      self_data.pos =buff_list.position_d[self_idx];
         self_data.pos.w = 0;
-        ushort3 cell_posc = ParticlePos2CellPosM(self_data.pos, kDevSysPara.cell_size);
+        ushort3 cell_posc = ParticlePos2CellPosM(self_data.pos, kDevSysPara.cell_size, kDevSysPara.grid_size);
 
 		ushort3 cell_pos = calCI(cell_posc);
 		int xxx = (cell_posc.x) & 0x03;
@@ -1787,8 +1648,10 @@ void kncomputeDensityHybrid128n(int *cell_offset_M, ParticleIdxRange range, Part
         buff_list.position_d[self_idx].w = self_data.pos.w;
         buff_list.evaluated_velocity[self_idx].w = (__powf(__fdividef(self_data.pos.w, kDevSysPara.rest_density), 7) - 1) * kDevSysPara.gas_constant;
 
+#if !GSPH_HEADLESS
 		float denv = (5000 - buff_list.position_d[self_idx].w) / 6000;
 		buff_list.color[self_idx] = COLORA(1.0f*denv, 0.f, 1.0*denv, 1.0);
+#endif
     }
     else{
 
@@ -1813,7 +1676,7 @@ void kncomputeDensityHybrid128n(int *cell_offset_M, ParticleIdxRange range, Part
 
         if (self_idx < temp_cell_end)   // initialize self data
         {
-            data.pos = tex1Dfetch(texRef, self_idx);
+            data.pos = buff_list.position_d[self_idx];
         //    data.pos = buff_list.position_d[self_idx];
             data.pos.w = 0;
         }
@@ -1821,9 +1684,11 @@ void kncomputeDensityHybrid128n(int *cell_offset_M, ParticleIdxRange range, Part
 		sdata.initialize(bt.zzi, bt.zzz, bt.xxi, bt.xxx, cell_offset_M, isSame, cell_offset, cell_num, cellpos, kDevSysPara.grid_size);
         while (true)
         {
-			__syncthreads();
+            if (isSame) __syncthreads();
+            else __syncwarp();
 			int r = sdata.read32Data(cell_offset_M, isSame, buff_list);
-			__syncthreads();
+            if (isSame) __syncthreads();
+            else __syncwarp();
 		//	if (r > 32 && r < 64 && (threadIdx.x == 0 || threadIdx.x == 32)) printf("%d\n", r);
             if (0 == r) break;  // neighbor cells read complete
       //      __syncthreads();
@@ -1839,6 +1704,7 @@ void kncomputeDensityHybrid128n(int *cell_offset_M, ParticleIdxRange range, Part
             buff_list.position_d[self_idx].w = data.pos.w < kFloatSmall ? kDevSysPara.rest_density : data.pos.w;
             buff_list.evaluated_velocity[self_idx].w = (powf_7(__fdividef(data.pos.w, kDevSysPara.rest_density)) - 1) * kDevSysPara.gas_constant;
 
+#if !GSPH_HEADLESS
 			float denv = (5000 - buff_list.position_d[self_idx].w) / 6000;
 			if (isSame == 1){
 				buff_list.color[self_idx] = COLORA(0.f, 1.0f*denv, 1.0*denv, 1.0);
@@ -1846,6 +1712,7 @@ void kncomputeDensityHybrid128n(int *cell_offset_M, ParticleIdxRange range, Part
 			else{
 				buff_list.color[self_idx] = COLORA(1.0f*denv, 1.0f*denv, 0.f, 1.0);
 			}
+#endif
 
 
         }
@@ -1860,9 +1727,9 @@ void kncomputeForceHybrid128n(int *cell_offset_M,ParticleIdxRange range, Particl
         self_idx = cindex[self_idx];
 
         register CFData self_data;
-        self_data.pos = tex1Dfetch(texRef, self_idx);
+        self_data.pos = buff_list.position_d[self_idx];
      //   self_data.pos = buff_list.position_d[self_idx];
-        self_data.ev = tex1Dfetch(texRefe, self_idx); 
+        self_data.ev = buff_list.evaluated_velocity[self_idx];
    //     self_data.ev = buff_list.evaluated_velocity[self_idx];
        
 
@@ -1870,7 +1737,7 @@ void kncomputeForceHybrid128n(int *cell_offset_M,ParticleIdxRange range, Particl
         self_data.lplc_color = 0.0f;
 
 
-		ushort3 cell_posc = ParticlePos2CellPosM(self_data.pos, kDevSysPara.cell_size);
+		ushort3 cell_posc = ParticlePos2CellPosM(self_data.pos, kDevSysPara.cell_size, kDevSysPara.grid_size);
 
 		ushort3 cell_pos = calCI(cell_posc);
 		int xxx = (cell_posc.x) & 0x03;
@@ -1985,9 +1852,9 @@ void kncomputeForceHybrid128n(int *cell_offset_M,ParticleIdxRange range, Particl
         if (self_idx < temp_cell_end)   // init self data
         {
 			
-            self_data.pos = tex1Dfetch(texRef, self_idx);
+            self_data.pos = buff_list.position_d[self_idx];
        //     self_data.pos = buff_list.position_d[self_idx];
-            self_data.ev = tex1Dfetch(texRefe, self_idx);
+            self_data.ev = buff_list.evaluated_velocity[self_idx];
         //    self_data.ev = buff_list.evaluated_velocity[self_idx];
             self_data.grad_color = make_float3(0.0f, 0.0f, 0.0f);
             self_data.lplc_color = 0.0f;
@@ -1997,9 +1864,11 @@ void kncomputeForceHybrid128n(int *cell_offset_M,ParticleIdxRange range, Particl
 		sdata.initialize(bt.zzi, bt.zzz, bt.xxi, bt.xxx, cell_offset_M, isSame, cell_offset, cell_num, cellpos, kDevSysPara.grid_size);
         while (true)
         {
-			__syncthreads();
+            if (isSame) __syncthreads();
+            else __syncwarp();
 			int r = sdata.read32Data(cell_offset_M, isSame, buff_list);
-			__syncthreads();
+            if (isSame) __syncthreads();
+            else __syncwarp();
             if (0 == r) break;  // neighbor cells read complete
             
             if (self_idx < temp_cell_end)
@@ -2048,10 +1917,8 @@ void computeDensityHybrid128n(int *cell_offset_M, ParticleIdxRange range, Partic
         number_blocks += bt_offset;
     }
     if (number_blocks <= 0) return;
-    cudaBindTexture(0, texRef, buff_list_n.position_d);
 //	std::cout << ceil_int(num_block, 2) << "               " << num_block << "         asfasdfasfasdfafsd" << std::endl;
 	kncomputeDensityHybrid128n << <number_blocks, num_thread >> >(cell_offset_M, range, buff_list_n, cindex, cell_offset, cell_num, block_task, bt_offset);
-    cudaUnbindTexture(texRef);
 }
 
 void computeForceHybrid128n(int *cell_offset_M, ParticleIdxRange range, ParticleBufferList buff_list_n, int* cindex, int *cell_offset, int *cell_num, BlockTask *block_task, int num_block){
@@ -2064,8 +1931,6 @@ void computeForceHybrid128n(int *cell_offset_M, ParticleIdxRange range, Particle
         number_blocks += bt_offset;
     }
     if (number_blocks <= 0) return;
-    cudaBindTexture(0, texRef, buff_list_n.position_d);
-    cudaBindTexture(0, texRefe, buff_list_n.evaluated_velocity);
 	kncomputeForceHybrid128n << <number_blocks, num_thread >> >(cell_offset_M,range, buff_list_n, cindex, cell_offset, cell_num, block_task, bt_offset);
 }
 
@@ -2137,8 +2002,6 @@ void advance(ParticleBufferList buff_list, int nump)
 
 	//knIntegrateVelocitySim << <num_block, num_thread >> >(buff_list, nump);
     knIntegrateVelocityE << <num_block, num_thread >> >(buff_list, nump);
-    cudaUnbindTexture(texRef);
-    cudaUnbindTexture(texRefe);
 
 
 }
@@ -2148,8 +2011,6 @@ void advanceWave(ParticleBufferList buff_list, int nump, float time){
 
 
     knIntegrateVelocitySimWave << <num_block, num_thread >> >(buff_list, nump, time);
-    cudaUnbindTexture(texRef);
-    cudaUnbindTexture(texRefe);
 }
 
 void advanceMix(ParticleBufferList buff_list, int nump)
@@ -2606,9 +2467,10 @@ void computePredictedDensityAndPressureTRA(ParticleBufferList buff_list, int *ce
 void getMaxPredictedDensityCUDA(ParticleBufferList buff_list, float& max_predicted_density, unsigned int nump)
 {
     float* max_predicted_density_value;
-    cudaMalloc((void**)&max_predicted_density_value, sizeof(float));
+    CUDA_SAFE_CALL(cudaMalloc(&max_predicted_density_value, sizeof(float)));
     GetMaxValue << <1, 1 >> >(buff_list, max_predicted_density_value, nump);
-    cudaMemcpy(&max_predicted_density, max_predicted_density_value, sizeof(float), cudaMemcpyDeviceToHost);
+    CUDA_SAFE_CALL(cudaMemcpy(&max_predicted_density, max_predicted_density_value, sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_SAFE_CALL(cudaFree(max_predicted_density_value));
 }
 
 void computeCorrectivePressureForce(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task, int num_block)

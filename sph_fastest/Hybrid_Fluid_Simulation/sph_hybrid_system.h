@@ -14,8 +14,10 @@
 #include <utility>
 #include <vector>
 #include <cuda_runtime.h>
+#if !GSPH_HEADLESS
 #include <GL/glew.h>
 #include "gl_texture.h"
+#endif
 #include "high_resolution_timer.h"
 #include "sph_arrangement.cuh"
 #include "sph_parameter.h"
@@ -34,13 +36,22 @@ struct Scene
     float interval = 0.5f;
     float mass = 0.02f;
     uint recomm_nump = kDefaultNumParticles;
-	float x, y, z;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float kernel = 0.03f;
+    float time_step = 0.003f;
+    float rest_density = 1000.0f;
+    float gas_constant = 1.0f;
+    float viscosity = 6.5f;
+    float wall_damping = -0.5f;
 };
 
 class HybridSystem
 {
 public:
-    HybridSystem(const float3 &real_world_side, const float3 &sim_origin);
+    HybridSystem(const float3 &real_world_side, const float3 &sim_origin,
+                 const std::string &scene_file = "scene_default.json",
+                 bool benchmark = false);
+    void runBenchmark(int frames);
     ~HybridSystem();
 
     void tick();                            
@@ -51,9 +62,11 @@ public:
 
 	void insertParticles(unsigned int type);
 
+#if !GSPH_HEADLESS
     void drawParticles(float rad, int size);
     void drawInfo(GLdouble w, GLdouble h);
-	int loop;
+#endif
+    int loop = 0;
 
 private:
     void initializeScene(const std::string &file_name, Scene scene);
@@ -70,21 +83,25 @@ private:
 
     ParticleBufferObject device_buff_data_;
 
-    SystemParameter sys_para_;
+    SystemParameter sys_para_{};
+    bool benchmark_mode_ = false;
+    int tra_count_ = 0;
     //std::unique_ptr<Arrangement> arrangement_;
-	Arrangement *arrangement_;
+    Arrangement *arrangement_ = nullptr;
 	float particle_interval = 0.5f;
     HighResolutionTimerForWin frame_timer_;
     bool get_detailed_time_;
-    float total_time_;
-    float pre_time_, density_time_, force_time_;
+    float total_time_ = 0.0f;
+    float pre_time_ = 0.0f, density_time_ = 0.0f, force_time_ = 0.0f;
     bool generate_mesh_;
 	bool add_smoke_;
 
+#if !GSPH_HEADLESS
     // render
     PNGTexture particle_texture_;
-    GLuint position_vbo_;
-    GLuint color_vbo_;
+    GLuint position_vbo_ = 0;
+    GLuint color_vbo_ = 0;
+#endif
 
 	// action
 	void action1();

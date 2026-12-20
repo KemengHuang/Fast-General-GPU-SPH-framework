@@ -10,8 +10,6 @@
 #define _PARTICLE_H
 
 #include <windows.h>
-#include <GL/glew.h>
-#include <cuda_gl_interop.h>
 #include "cuda_call_check.h"
 //#include "sph_hybrid_system.h"
 
@@ -71,10 +69,9 @@ enum condition { FLUID, SOLID,  };
 struct BlockTask
 {
 	
-	char isSame;
-	int cellid;
-//	ushort3 cell_pos;
-	unsigned short p_offset;
+    int cellid;
+    int p_offset;
+    char isSame;
 	char xxi;
 	char xxx;
 	char yyi;
@@ -163,7 +160,7 @@ public:
     explicit ParticleBufferObject();
     ParticleBufferObject(unsigned int cap, BufferType type);
     ParticleBufferObject(const ParticleBufferObject&) = delete;
-    ParticleBufferObject& operator=(const ParticleBufferList&) = delete;
+    ParticleBufferObject& operator=(const ParticleBufferObject&) = delete;
     ~ParticleBufferObject();
 
     void allocate(unsigned int nump, BufferType type);
@@ -185,7 +182,7 @@ public:
     void swapObj(ParticleBufferObject &obj);
 
 private:
-    ParticleBufferList buff_list_;
+    ParticleBufferList buff_list_{};
     BufferType type_ = kBuffTypeNone;
     unsigned int capacity_ = 0U;
     const ParticleBufferObject *base_buffer_ = nullptr;

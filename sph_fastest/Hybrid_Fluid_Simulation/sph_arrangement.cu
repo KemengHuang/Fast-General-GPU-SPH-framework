@@ -9,6 +9,7 @@
 #include "sph_arrangement.cuh"
 #include <device_launch_parameters.h>
 #include <thrust/sort.h>
+#include <thrust/scan.h>
 #include <thrust/device_ptr.h>
 #include "cuda_prescan/scan.cuh"
 #include "gpu_model.cuh"
@@ -92,7 +93,7 @@ __global__ void CountingSort_Cell_Sum_two_M(int* hashp, int *p_offset, int *hash
 		//selfHash = block_reqs[selfHash] > 0 ? (selfHash + numc) : selfHash;
 
 
-		selfHash = block_reqs[selfHash] <<5 > p_offset[x_id] ? (selfHash + numc) : selfHash;
+		selfHash = (block_reqs[selfHash] << 5) > p_offset[x_id] ? (selfHash + numc) : selfHash;
 		/*   int thd = block_reqs[selfHash] * 32;
 		if (thd <= p_offset[x_id]){
 		selfHash = selfHash;
@@ -359,7 +360,6 @@ void knFindHybridModeMiddleValue(int numc, int *mid_val, int *hash, unsigned int
 {
     extern __shared__ int shared_hash[];
     unsigned int idx = threadIdx.x + __umul24(blockDim.x, blockIdx.x);
-    if (idx == 0){ *mid_val = -1; }
     int self_hash;
     if (idx < nump){
         self_hash = hash[idx];
@@ -370,6 +370,9 @@ void knFindHybridModeMiddleValue(int numc, int *mid_val, int *hash, unsigned int
     }
     __syncthreads();
     if (idx < nump) {
+        // Sorted TRA keys precede SMS keys. Only an all-TRA array lacks
+        // a transition, so the final lane can set the sentinel without a race.
+        if (idx == nump - 1 && self_hash < numc) *mid_val = -1;
         int prior_hash = idx == 0 ? -1 : shared_hash[threadIdx.x];
         if (self_hash != prior_hash){
             if (hash2blockeq(self_hash, numc) > 0) {
@@ -556,7 +559,7 @@ void knFindCellRange(int *start_idx, int *end_idx, int *hash, unsigned int nump)
 //
 //    for (int i = offset; i < offset + numb; ++i)
 //    {
-//        BlockTask bt;
+//        BlockTask bt{};
 //        bt.cell_pos = CellIdx2CellPos(idx, grid_size);
 //        bt.sub_idx = i - offset;
 //        block_tasks[i] = bt;
@@ -623,7 +626,12 @@ Arrangement::Arrangement(ParticleBufferObject &buff_list, ParticleBufferObject &
     CUDA_SAFE_CALL(cudaMalloc(&cell_type, numc_ * sizeof(int)));
 
 
-    CUDA_SAFE_CALL(cudaMalloc(&d_block_task_, numc_ * 10 * sizeof(BlockTask)));
+    // A dense grid can require more than ten tasks per cell. Reserve
+    // one partial task per cell and room for the odd-pair descriptor.
+    const size_t task_bound = (static_cast<size_t>(nump_) + 31) / 32 + numc_ + 1;
+    const size_t old_capacity = static_cast<size_t>(numc_) * 10;
+    const size_t task_capacity = old_capacity > task_bound ? old_capacity : task_bound;
+    CUDA_SAFE_CALL(cudaMalloc(&d_block_task_, task_capacity * sizeof(BlockTask)));
     CUDA_SAFE_CALL(cudaMalloc(&d_num_block_, sizeof(int)));
 
     CUDA_SAFE_CALL(cudaMalloc(&d_middle_value_, sizeof(int)));
@@ -793,7 +801,7 @@ void knArrangeTasksFixed(BlockTask *block_tasks, int *num_block, int *block_reqs
     ushort3 cell_pos = CellIdx2CellPos(idx, grid_size);
 
     for (int i = offset; i < offset + numb; ++i) {
-        BlockTask bt;
+        BlockTask bt{};
 //        bt.cell_pos = cell_pos;
         bt.p_offset = p_offset;
 		bt.cellid = idx;
@@ -828,7 +836,7 @@ void knArrangeTasksFixedM(int *hash, int* celloff, int *cellnum, BlockTask *bloc
 		int hashA = hash[start + p_offset];
 		int xxi = ((hashA & 0x030) >> 4);
 		int zzi = ((hashA & 0x0c) >> 2);
-		BlockTask bt;
+		BlockTask bt{};
 	//	bt.cell_pos = cell_pos;
 		bt.p_offset = p_offset;
 		bt.cellid = idx;
@@ -865,7 +873,7 @@ void knArrangeTasksFixedM(int *hash, int* celloff, int *cellnum, BlockTask *bloc
 }
 
 __global__
-void judgeTask(BlockTask *block_tasks, int *num_block) {
+void judgeTask(BlockTask *block_tasks, int *num_block, const int *cell_num) {
 	unsigned int idx = threadIdx.x + __umul24(blockDim.x, blockIdx.x);
 	int numb = num_block[0];
 	if (idx >= numb) return;
@@ -910,9 +918,10 @@ void judgeTask(BlockTask *block_tasks, int *num_block) {
 		}
 		if (idx == numb - 1){
 			block_tasks[idx].isSame = 1;
-			block_tasks[idx + 1].isSame = 1;
-			block_tasks[idx + 1].cellid = block_tasks[idx].cellid;
-			block_tasks[idx + 1].p_offset = block_tasks[idx].p_offset + 32;
+			// The physical cell can have a TRA tail after the last SMS task.
+			// Its padded partner must have no active lanes, even in that case.
+			block_tasks[idx + 1] = block_tasks[idx];
+			block_tasks[idx + 1].p_offset = cell_num[block_tasks[idx].cellid];
 		}
 	}
 }
@@ -925,7 +934,8 @@ void Arrangement::arrangeBlockTasksFixedM(int *hash, int *celloff, int *cellnum,
 
 	CUDA_SAFE_CALL(cudaMemcpy(&h_num_cta_, d_num_cta_, sizeof(int), cudaMemcpyDeviceToHost));
 
-	judgeTask << <ceil_int(h_num_cta_, num_thread), num_thread >> >(d_task_array, d_num_cta_);
+	if (h_num_cta_ > 0)
+		judgeTask << <ceil_int(h_num_cta_, num_thread), num_thread >> >(d_task_array, d_num_cta_, d_cell_nump_);
 }
 
 void Arrangement::arrangeBlockTasksFixed(BlockTask* d_task_array, int* d_cta_reqs, int* d_task_array_offset, int cta_size) {
@@ -936,7 +946,8 @@ void Arrangement::arrangeBlockTasksFixed(BlockTask* d_task_array, int* d_cta_req
 
     CUDA_SAFE_CALL(cudaMemcpy(&h_num_cta_, d_num_cta_, sizeof(int), cudaMemcpyDeviceToHost));
 
-	judgeTask << <ceil_int(h_num_cta_, num_thread), num_thread >> >(d_task_array, d_num_cta_);
+	if (h_num_cta_ > 0)
+		judgeTask << <ceil_int(h_num_cta_, num_thread), num_thread >> >(d_task_array, d_num_cta_, d_cell_nump_);
 
 	//BlockTask *h_task = new BlockTask[h_num_cta_[0]];
 	//std::ofstream outt("hkhkhkhkhkhkhkhkhkhkhkhkhkhkhkhkhkhkhkhkhk.txt");
@@ -977,7 +988,8 @@ void Arrangement::assignTasksFixedCTA() {
     knArrangeTasksFixed << <num_blockc, num_thread >> >(d_block_task_, d_num_cta_, d_block_reqs_, d_task_array_offset_32_, grid_size_, 32, numc_);
 
     CUDA_SAFE_CALL(cudaMemcpy(&h_num_cta_, d_num_cta_, sizeof(int), cudaMemcpyDeviceToHost));
-	judgeTask << <ceil_int(h_num_cta_, num_thread), num_thread >> >(d_block_task_, d_num_cta_);
+	if (h_num_cta_ > 0)
+		judgeTask << <ceil_int(h_num_cta_, num_thread), num_thread >> >(d_block_task_, d_num_cta_, d_cell_nump_);
 }
 
 
@@ -1175,7 +1187,9 @@ __global__ void CountingSort_Result_M(int *p_offset_p, int *p_offset, int *hash,
 		new_data.position_d[p_id] = old_data.position_d[id];
 		new_data.velocity[p_id] = old_data.velocity[id];
 		new_data.evaluated_velocity[p_id] = old_data.evaluated_velocity[id];
+#if !GSPH_HEADLESS
 		new_data.color[p_id] = old_data.color[id];
+#endif
 		//        new_data.phase[p_id] = old_data.phase[id];
 	}
 }

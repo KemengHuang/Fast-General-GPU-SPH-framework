@@ -1,5 +1,7 @@
 #include <GL\glew.h>
 #include <GL\freeglut.h>
+#include <cstdio>
+#include <memory>
 #include <sstream>
 #include <cuda_runtime.h>
 #include "save_screen.h"
@@ -10,10 +12,8 @@
 
 //#pragma comment(lib, "glew32.lib") 
 
-sph::HybridSystem *sph_system;
-
-Timer *sph_timer;
-char *window_title;
+std::unique_ptr<sph::HybridSystem> sph_system;
+Timer sph_timer;
 
 GLuint v;
 GLuint f;
@@ -31,8 +31,7 @@ bool init_cuda(void)
     int count = 0;
     int i = 0;
 
-    cudaGetDeviceCount(&count);
-    if (count == 0)
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
     {
         fprintf(stderr, "There is no device.\n");
         return false;
@@ -56,7 +55,11 @@ bool init_cuda(void)
         return false;
     }
 
-    cudaSetDevice(i);
+    if (cudaSetDevice(i) != cudaSuccess)
+    {
+        fprintf(stderr, "Could not select CUDA device %d.\n", i);
+        return false;
+    }
 
     printf("CUDA initialized.\n");
     return true;
@@ -184,7 +187,7 @@ void draw_box(float ox, float oy, float oz, float width, float height, float len
 }
 
 //sf 设置长方体
-void init_sph_system()
+void init_sph_system(const std::string &scene_file)
 {
     real_world_origin.x = -40.0f;
     real_world_origin.y = -40.0f;
@@ -194,21 +197,23 @@ void init_sph_system()
     real_world_side.y = 80.0f;
     real_world_side.z = 80.0f;
 
-    sph_system = new sph::HybridSystem(real_world_side, real_world_origin);
-
-    sph_timer = new Timer();
-    window_title = (char *)malloc(sizeof(char) * 50);
+    sph_system.reset(new sph::HybridSystem(real_world_side, real_world_origin, scene_file, false));
 }
 
-void init()
+bool init()
 {
-    glewInit();
+    const GLenum status = glewInit();
+    if (status != GLEW_OK)
+    {
+        fprintf(stderr, "GLEW initialization failed: %s\n", glewGetErrorString(status));
+        return false;
+    }
 
     glViewport(0, 0, window_width, window_height);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
 
-    gluPerspective(45.0, (float)window_width / window_height, 10.0f, 500.0);
+    gluPerspective(45.0, (float)window_width / window_height, 0.1, 500.0);
 
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
@@ -219,6 +224,7 @@ void init()
 
     light[1].x = 55;		light[1].y = 140;	light[1].z = 50;	light[1].w = 1;
     light_to[1].x = 0;	light_to[1].y = 0;	light_to[1].z = 0;		light_to[1].w = 1;
+    return true;
 }
 
 void init_ratio()
@@ -296,51 +302,34 @@ void display_func()
 
     draw_scene();
 
+    // Capture the back buffer before swapping makes its contents undefined.
+    if (screenshot)
+    {
+        static unsigned int step = 0;
+        if (step % 8 == 0)
+        {
+            std::stringstream ss;
+            ss << "screenshot/step_";
+            ss.fill('0');
+            ss.width(5);
+            ss << step / 8;
+            SaveScreenShot(static_cast<int>(window_width), static_cast<int>(window_height), ss.str());
+        }
+        ++step;
+    }
     glutSwapBuffers();
 
-    sph_timer->update();
-    memset(window_title, 0, 50);
-    sprintf(window_title, "Hybrid GPU Parallel SPH. FPS: %f", sph_timer->get_fps());
-    glutSetWindowTitle(window_title);
+    sph_timer.update();
+    char title[96];
+    std::snprintf(title, sizeof(title), "Hybrid GPU Parallel SPH. FPS: %.2f", sph_timer.get_fps());
+    glutSetWindowTitle(title);
+}
 
-
-	if (screenshot)
-	{
-		static unsigned int step = 0;
-
-		if (step % 8 == 0)
-		{
-			std::stringstream ss;
-			ss << "screenshot/step_";
-			ss.fill('0');
-			ss.width(5);
-			ss << step / 8;
-			std::string file_path = ss.str();
-			SaveScreenShot(window_width, window_height, file_path);
-		}
-
-		++step;
-	}
-    //if (screenshot)
-    //{
-    //    //static unsigned int step = 0;
-
-    //    /*std::stringstream ss;
-    //    ss << "screenshot/step_";
-    //    ss.fill('0');
-    //    ss.width(5);
-    //    ss << sph_system->loop;
-    //    std::string file_path = ss.str();*/
-
-    //    char bmp_name[30] = "screenshot/step_";
-    //    char number[10];
-    //    //        itoa(sph_system->loop, number, 10);
-
-    //    strcat(bmp_name, number);
-    //    SaveScreenShot(window_width, window_height, bmp_name);
-
-    //    //++step;
-    //}
+void close_func()
+{
+    // Destroy GL-backed resources while the window context is still current.
+    glutIdleFunc(nullptr);
+    sph_system.reset();
 }
 
 void idle_func()
@@ -350,6 +339,8 @@ void idle_func()
 
 void reshape_func(GLint width, GLint height)
 {
+    if (width < 1) width = 1;
+    if (height < 1) height = 1;
     window_width = width;
     window_height = height;
 
@@ -357,7 +348,7 @@ void reshape_func(GLint width, GLint height)
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
 
-    gluPerspective(45.0, (float)width / height, 0.001, 500.0);
+    gluPerspective(45.0, (float)width / height, 0.1, 500.0);
 
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
@@ -366,17 +357,11 @@ void reshape_func(GLint width, GLint height)
 
 void keyboard_func(unsigned char key, int x, int y)
 {
-    if (key == 't')
+    if (key == 't' && !sph_system->isRunning())
     {
+        sph_system->setPause();
         sph_system->tick();
-
-        //for (size_t i = 0; i < 4; ++i)
-        //{
-        //    float3 pos = sph->get_position(i);
-        //    printf("(%f, %f, %f) \n", pos.x, pos.y, pos.z);
-        //}
-        //printf("\n");
-        printf("--------\n");
+        sph_system->setPause();
     }
 
     if (key == ' ')
@@ -393,7 +378,7 @@ void keyboard_func(unsigned char key, int x, int y)
 	{
 		psize += 1;
 	}
-	if (key == 'u')
+	if (key == 'u' && psize > 1)
 	{
 		psize -= 1;
 	}
@@ -500,17 +485,28 @@ void motion_func(int x, int y)
     glutPostRedisplay();
 }
 
+#ifdef GSPH_OLD_SOURCE_DIR
+int runGuiApplication(int argc, char **argv, const std::string &scene_file)
+{
+#else
 int main(int argc, char **argv)
 {
+    const std::string scene_file = "scene_default.json";
+#endif
     glutInit(&argc, argv);
+    glutSetOption(GLUT_ACTION_ON_WINDOW_CLOSE, GLUT_ACTION_GLUTMAINLOOP_RETURNS);
     glutInitDisplayMode(GLUT_DEPTH | GLUT_DOUBLE | GLUT_RGBA);
     glutInitWindowPosition(0, 0);
     glutInitWindowSize(window_width, window_height);
-    glutCreateWindow("SPH Fluid 3D");
-
-    if (!init_cuda()) return -1;
-    init();
-    init_sph_system();
+    const int window = glutCreateWindow("SPH Fluid 3D");
+    if (!window) return EXIT_FAILURE;
+    if (!init_cuda() || !init())
+    {
+        glutDestroyWindow(window);
+        return EXIT_FAILURE;
+    }
+    init_sph_system(scene_file);
+    glutCloseFunc(close_func);
     init_ratio();
     //set_shaders();
     glEnable(GL_VERTEX_PROGRAM_POINT_SIZE_NV);

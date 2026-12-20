@@ -1,6 +1,54 @@
 # Fast-SPH-framework
 This framework represents a fast general implementation of GPU SPH method utilizing the uniform grid approach.
 
+[Comparison with main and raw timings](benchmarks/legacy_vs_main.md)
+
+## Running the legacy solver on modern CUDA
+
+This branch keeps the original Thrust scans, two-stage counting sort and
+64-thread hybrid SMS/TRA solver. Use CMake for CUDA 12/13. The archived Visual
+Studio project still targets CUDA 11.6 and an obsolete GPU architecture.
+
+Install Visual Studio 2022 with v143, CMake 3.21+, the CUDA toolkit and vcpkg
+`jsoncpp:x64-windows`. The viewer also needs `glew:x64-windows` and
+`freeglut:x64-windows`. Set `CUDA_PATH` and `VCPKG_ROOT` to their installation
+directories. For an RTX 5090, run these commands from the repository root.
+
+```powershell
+cmake --preset vs2022-headless -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build --preset vs2022-headless
+ctest --test-dir build/old/vs2022-headless -C Release --output-on-failure
+./build/old/vs2022-headless/Release/gsph.exe --benchmark 200
+./build/old/vs2022-headless/Release/gsph.exe --benchmark 50 -s scene_default1.json
+```
+
+Use the `vs2022-release` preset for the viewer. Launch its executable without a
+frame count and press Space to run. The matching local machine presets are
+`local-headless` and `local-release` when `CMakeUserPresets.json` is available.
+All old presets use `build/old/<preset>/Release` so the `main` binaries remain
+available during branch comparisons.
+
+The benchmark accepts `--scene` or `-s` and `--benchmark` or `--headless`.
+Use more than five frames for wall-clock throughput. The first five frames
+provide separate event timings. The measured interval includes the legacy
+grid synchronization and solver launches and ends at a device synchronization.
+It excludes initialization, window rendering, display readbacks and checksums.
+The fourth checksum sums reciprocal densities to match `main`, though this
+solver stores density directly.
+
+The surface tension term uses 0.75 by default. For a diagnostic run with the
+historical integer-division result, configure a separate build with
+`-DGSPH_OLD_MATCH_SURFACE=OFF`. The other compatibility and safety fixes still
+apply. The regression test runs when Python 3.8+ is available and the corrected
+coefficient is enabled.
+
+To compare two saved builds, supply both executables and one shared scene. The
+script alternates order and saves one row per run. Use a fresh CSV path.
+
+```powershell
+python tests/compare_branches.py --old build/old/local-headless/Release/gsph.exe --main build/local-headless/Release/gsph.exe --scene sph_fastest/Hybrid_Fluid_Simulation/scene_default.json --frames 200 --pairs 4 --csv build/old/run1.csv
+```
+
 DESCRIPTION
 ===========
 This project is the source code of ["Novel Hierarchical Strategies for SPH-centric Algorithms on GPGPU"](https://doi.org/10.1016/j.gmod.2020.101088)

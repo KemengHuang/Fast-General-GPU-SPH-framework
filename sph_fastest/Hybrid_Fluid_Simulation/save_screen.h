@@ -9,71 +9,56 @@
 #ifndef _SAVE_SCREEN_H
 #define _SAVE_SCREEN_H
 
-#include <GL\GL.h>
+#include <GL/glew.h>
 #include <windows.h>
+#include <cstdio>
 #include <string>
+#include <vector>
 
-#define BITMAP_ID 0x4D42        // the universal bitmap ID  
-
-BITMAPINFOHEADER    bitmapInfoHeader;
-
-bool WriteBitmapFile(int width, int height, const std::string &file_name, unsigned char *bitmapData)
-{ 
-    BITMAPFILEHEADER bitmapFileHeader;
-    memset(&bitmapFileHeader, 0, sizeof(BITMAPFILEHEADER));
-    bitmapFileHeader.bfSize = sizeof(BITMAPFILEHEADER);
-    bitmapFileHeader.bfType = 0x4d42;   //BM  
-    bitmapFileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-
-    BITMAPINFOHEADER bitmapInfoHeader;
-    memset(&bitmapInfoHeader, 0, sizeof(BITMAPINFOHEADER));
-    bitmapInfoHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bitmapInfoHeader.biWidth = width;
-    bitmapInfoHeader.biHeight = height;
-    bitmapInfoHeader.biPlanes = 1;
-    bitmapInfoHeader.biBitCount = 24;
-    bitmapInfoHeader.biCompression = BI_RGB;
-    bitmapInfoHeader.biSizeImage = width * abs(height) * 3;
-
-    //////////////////////////////////////////////////////////////////////////  
-    FILE * filePtr;        
-    unsigned char tempRGB;  
-    int imageIdx;
-
-    for (imageIdx = 0; imageIdx < (int)bitmapInfoHeader.biSizeImage; imageIdx += 3)
-    {
-        tempRGB = bitmapData[imageIdx];
-        bitmapData[imageIdx] = bitmapData[imageIdx + 2];
-        bitmapData[imageIdx + 2] = tempRGB;
-    }
-
-    filePtr = fopen(file_name.c_str(), "wb");
-    if (NULL == filePtr)
-    {
-        return false;
-    }
-
-    fwrite(&bitmapFileHeader, sizeof(BITMAPFILEHEADER), 1, filePtr);
-
-    fwrite(&bitmapInfoHeader, sizeof(BITMAPINFOHEADER), 1, filePtr);
-
-    fwrite(bitmapData, bitmapInfoHeader.biSizeImage, 1, filePtr);
-
-    fclose(filePtr);
-    return true;
-}
-
-void SaveScreenShot(int width, int height, const std::string &file_name)
+inline bool WriteBitmapFile(int width, int height, const std::string &file_name,
+                            const std::vector<unsigned char> &pixels)
 {
-    int data_len = height * width * 3;      // bytes
-    void *screen_data = malloc(data_len);
-    memset(screen_data, 0, data_len);
-    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, screen_data);
+    BITMAPFILEHEADER header{};
+    header.bfType = 0x4d42;
+    header.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    header.bfSize = header.bfOffBits + static_cast<DWORD>(pixels.size());
 
-    WriteBitmapFile(width, height, file_name + ".bmp", (unsigned char*)screen_data);
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(info);
+    info.biWidth = width;
+    info.biHeight = height;
+    info.biPlanes = 1;
+    info.biBitCount = 24;
+    info.biCompression = BI_RGB;
+    info.biSizeImage = static_cast<DWORD>(pixels.size());
 
-    free(screen_data);
+    FILE *file = std::fopen(file_name.c_str(), "wb");
+    if (!file) return false;
+    const bool ok = std::fwrite(&header, sizeof(header), 1, file) == 1 &&
+                    std::fwrite(&info, sizeof(info), 1, file) == 1 &&
+                    std::fwrite(pixels.data(), pixels.size(), 1, file) == 1;
+    return std::fclose(file) == 0 && ok;
 }
 
+inline void SaveScreenShot(int width, int height, const std::string &file_name)
+{
+    if (width <= 0 || height <= 0) return;
+    // A bottom-up 24-bit BMP uses BGR pixels and four-byte row alignment.
+    const size_t stride = (static_cast<size_t>(width) * 3 + 3) & ~size_t(3);
+    const size_t max_bytes = MAXDWORD - sizeof(BITMAPFILEHEADER) - sizeof(BITMAPINFOHEADER);
+    if (stride > max_bytes / height) return;
+    std::vector<unsigned char> pixels(stride * height);
+    GLint alignment;
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, width, height, GL_BGR, GL_UNSIGNED_BYTE, pixels.data());
+    glPixelStorei(GL_PACK_ALIGNMENT, alignment);
 
-#endif/*_SAVE_SCREEN_H*/
+    const size_t slash = file_name.find_last_of("/\\");
+    if (slash != std::string::npos && slash > 0)
+        CreateDirectoryA(file_name.substr(0, slash).c_str(), nullptr);
+    if (!WriteBitmapFile(width, height, file_name + ".bmp", pixels))
+        std::fprintf(stderr, "Could not save %s.bmp\n", file_name.c_str());
+}
+
+#endif /* _SAVE_SCREEN_H */

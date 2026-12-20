@@ -30,9 +30,7 @@ const int kNumNeighborCells = 64;
 const int rate = 2;
 
 
-texture<float4, 1, cudaReadModeElementType> texRef;
 
-texture<float4, 1, cudaReadModeElementType> texRefe;
 
 
 struct GrediData
@@ -135,6 +133,7 @@ public:
                 cell_nump_[idx] = my_cell_nump;
             }
         }
+        __syncwarp(); // Publish all nine rows before any lane scans them.
         current_cell_index_[idx] = 9;
         offset_in_cell_[idx] = 0;
 
@@ -250,6 +249,7 @@ public:
 								lay++;
 								if (lay >= leng){
 									my_cell_nump = 0;
+									break;
 								}
 							}
 						}
@@ -263,6 +263,7 @@ public:
 								lay++;
 								if (lay >= leng){
 									my_cell_nump = 0;
+									break;
 								}
 							}
 						}
@@ -319,7 +320,7 @@ public:
 			int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
 			if (num_read > bj) {
 				int read_idx = cell_offset_[curr_cell_index] + offset_in_cell + bj;
-				position_[idx] = tex1Dfetch(texRef, read_idx);
+				position_[idx] = buff_list.position_d[read_idx];
 			}
 			if (remain_nump > readDataSize) offset_in_cell_[idx] += readDataSize;
 			else {
@@ -349,7 +350,7 @@ public:
 				int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
 				if (num_read > bj) {
 					int read_idx = celloff + offset_in_cell + bj;
-					position_[idx] = tex1Dfetch(texRef, read_idx);
+					position_[idx] = buff_list.position_d[read_idx];
 				}
 				if (remain_nump > readDataSize) offset_in_cell_[idx] += readDataSize;
 				else {
@@ -389,7 +390,7 @@ public:
 				int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
 				if (num_read > bj) {
 					int read_idx = celloff + offset_in_cell + bj;
-					position_[idx] = tex1Dfetch(texRef, read_idx);
+					position_[idx] = buff_list.position_d[read_idx];
 				}
 				if (remain_nump > readDataSize) offset_in_cell_[idx] += readDataSize;
 				else {
@@ -414,6 +415,7 @@ public:
 				return num_read;
 			}
 		}
+        return 0;
 	}
     __device__  float4 & getPos(uint idx) {
 		return position_[idx];
@@ -460,6 +462,7 @@ public:
                 cell_nump_[idx] = my_cell_nump;
             }
         }
+        __syncwarp(); // Publish all nine rows before any lane scans them.
         current_cell_index_[idx] = 9;
         offset_in_cell_[idx] = 0;
 
@@ -588,6 +591,7 @@ public:
 								lay++;
 								if (lay >= leng){
 									my_cell_nump = 0;
+									break;
 								}
 							}
 						}
@@ -601,6 +605,7 @@ public:
 								lay++;
 								if (lay >= leng){
 									my_cell_nump = 0;
+									break;
 								}
 							}
 						}
@@ -666,8 +671,8 @@ public:
 			int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
 			if (num_read > bj) {
 				int read_idx = cell_offset_[curr_cell_index] + offset_in_cell + bj;
-				position_d[idx] = tex1Dfetch(texRef, read_idx);
-				ev_[idx] = tex1Dfetch(texRefe, read_idx);
+				position_d[idx] = buff_list.position_d[read_idx];
+				ev_[idx] = buff_list.evaluated_velocity[read_idx];
 				//         position_d[idx] = buff_list.position_d[read_idx];
 				//         ev_[idx] = buff_list.evaluated_velocity[read_idx];
 			}
@@ -699,8 +704,8 @@ public:
 				int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
 				if (num_read > bj) {
 					int read_idx = celloff + offset_in_cell + bj;
-					position_d[idx] = tex1Dfetch(texRef, read_idx);
-					ev_[idx] = tex1Dfetch(texRefe, read_idx);
+					position_d[idx] = buff_list.position_d[read_idx];
+					ev_[idx] = buff_list.evaluated_velocity[read_idx];
 					//         position_d[idx] = buff_list.position_d[read_idx];
 					//         ev_[idx] = buff_list.evaluated_velocity[read_idx];
 				}
@@ -742,8 +747,8 @@ public:
 				int num_read = remain_nump > readDataSize ? readDataSize : remain_nump;
 				if (num_read > bj) {
 					int read_idx = celloff + offset_in_cell + bj;
-					position_d[idx] = tex1Dfetch(texRef, read_idx);
-					ev_[idx] = tex1Dfetch(texRefe, read_idx);
+					position_d[idx] = buff_list.position_d[read_idx];
+					ev_[idx] = buff_list.evaluated_velocity[read_idx];
 					//         position_d[idx] = buff_list.position_d[read_idx];
 					//         ev_[idx] = buff_list.evaluated_velocity[read_idx];
 				}
@@ -770,6 +775,7 @@ public:
 				return num_read;
 			}
 		}
+        return 0;
     }
 
 	__device__ float4 & getPosition(unsigned int idx) { return position_d[idx]; }

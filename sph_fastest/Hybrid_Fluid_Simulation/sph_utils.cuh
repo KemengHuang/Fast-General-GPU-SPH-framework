@@ -18,23 +18,33 @@ namespace sph
 	const int kInvalidCellIdx = 0xffffffff;
 
 	__device__ __host__
-		inline int ceil_int(int a, int b) { return (a + b - 1) / b; }
+		inline int ceil_int(int a, int b) { return (static_cast<unsigned int>(a) + b - 1u) / b; }
 
-	__device__
-		inline ushort3 ParticlePos2CellPos(const float4 &pos, float cell_size)
-	{
-			return make_ushort3(floorf(pos.x / cell_size),
-				floorf(pos.y / cell_size),
-				floorf(pos.z / cell_size));
-		}
-	__device__
-		inline ushort3 ParticlePos2CellPosM(const float4 &pos, float cell_size)
-	{
-			float rat = 4.f / cell_size;
-			return make_ushort3(floorf(pos.x *rat),
-				floorf(pos.y *rat),
-				floorf(pos.z *rat));
-		}
+    // Clamp particle coordinates before converting to unsigned. Neighbor
+    // lookups below must still return kInvalidCellIdx outside the domain.
+    __device__ inline unsigned short particleCoord(float scaled, int count)
+    {
+        return static_cast<unsigned short>(
+            fminf(fmaxf(floorf(scaled), 0.0f), static_cast<float>(count - 1)));
+    }
+
+    __device__ inline ushort3 ParticlePos2CellPos(
+        const float4 &pos, float cell_size, const ushort3 &grid)
+    {
+        return make_ushort3(particleCoord(pos.x / cell_size, grid.x),
+                            particleCoord(pos.y / cell_size, grid.y),
+                            particleCoord(pos.z / cell_size, grid.z));
+    }
+
+    __device__ inline ushort3 ParticlePos2CellPosM(
+        const float4 &pos, float cell_size, const ushort3 &grid)
+    {
+        const float rat = 4.f / cell_size;
+        return make_ushort3(particleCoord(pos.x * rat, grid.x * 4),
+                            particleCoord(pos.y * rat, grid.y * 4),
+                            particleCoord(pos.z * rat, grid.z * 4));
+    }
+
 	__device__
 		inline int CellPos2CellIdx(const ushort3 &cell_pos, const ushort3 &grid_size)
 	{
@@ -48,7 +58,7 @@ namespace sph
 	__device__
 		inline int ParticlePos2CellIdx(const float4 &pos, const ushort3 &grid_size, float cell_size)
 	{
-			ushort3 cell_pos = ParticlePos2CellPos(pos, cell_size);
+			ushort3 cell_pos = ParticlePos2CellPos(pos, cell_size, grid_size);
 			return CellPos2CellIdx(cell_pos, grid_size);
 		}
 	__device__
@@ -77,7 +87,7 @@ namespace sph
 	__device__
 		inline int ParticlePos2CellIdxM(const float4 &pos, const ushort3 &grid_size, float cell_size)
 	{
-			ushort3 cell_pos = ParticlePos2CellPosM(pos, cell_size);
+			ushort3 cell_pos = ParticlePos2CellPosM(pos, cell_size, grid_size);
 			return CellPos2CellIdxM(cell_pos, grid_size);
 		}
 	__device__

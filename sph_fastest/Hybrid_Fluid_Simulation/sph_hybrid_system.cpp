@@ -13,7 +13,12 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#include <stdexcept>
+#include <climits>
+#include <cmath>
+#if !GSPH_HEADLESS
 #include <GL/freeglut.h>
+#endif
 #include "json/json.h"
 #include "json/reader.h"
 #include "cuda_math.cuh"
@@ -25,7 +30,6 @@
 namespace sph
 {
 
-const char *kDefaultSceneFileName = "scene_default.json";
 const uint kDefaultBufferCapacity = 65536U;
 
 /****************************** utilities ******************************/
@@ -66,7 +70,13 @@ bool readSceneFromJsonFile(Scene *out, const std::string &file_name)
 		{
 			out->recomm_nump = root["recomm_nump"].asUInt();
 		}
-		if (root.isMember("fluid_block"))
+		out->kernel = root.get("kernel", out->kernel).asFloat();
+        out->time_step = root.get("time_step", out->time_step).asFloat();
+        out->rest_density = root.get("rest_density", out->rest_density).asFloat();
+        out->gas_constant = root.get("gas_constant", out->gas_constant).asFloat();
+        out->viscosity = root.get("viscosity", out->viscosity).asFloat();
+        out->wall_damping = root.get("wall_damping", out->wall_damping).asFloat();
+        if (root.isMember("fluid_block"))
 		{
 			Json::Value fluid_blocks = root["fluid_block"];
 			for (int i = 0; i < fluid_blocks.size(); ++i)
@@ -90,23 +100,55 @@ bool readSceneFromJsonFile(Scene *out, const std::string &file_name)
 	return true;
 }
 //sf 设置SPH系统参数
-inline void defaultInitializeSPHSysPara(SystemParameter &sys_para, Scene *scene)
+inline void defaultInitializeSPHSysPara(SystemParameter &sys_para, Scene *scene, const std::string &path)
 {
 	
-	if (!readSceneFromJsonFile(scene, kDefaultSceneFileName))
-	{
-		return;
-	}
+	if (!readSceneFromJsonFile(scene, path))
+        throw std::runtime_error("Failed to load scene: " + path);
+
+    auto checkPositive = [](float value, const char *field) {
+        if (!std::isfinite(value) || value <= 0)
+            throw std::runtime_error(std::string("Scene ") + field + " must be finite and positive.");
+    };
+    checkPositive(scene->mass, "mass");
+    checkPositive(scene->interval, "interval");
+    checkPositive(scene->kernel, "kernel");
+    checkPositive(scene->kernel * scene->interval, "particle spacing");
+    checkPositive(scene->rest_density, "rest_density");
+    if (!std::isfinite(scene->time_step) || !std::isfinite(scene->wall_damping) ||
+        !std::isfinite(scene->viscosity) || !std::isfinite(scene->gas_constant))
+        throw std::runtime_error("Non-finite scene parameter.");
+
+    float3 bounds = make_float3(1, 1, 1);
+    for (const auto &block : scene->fluid_blocks)
+    {
+        bounds.x = fmaxf(bounds.x, block.second.x + 2 * scene->kernel);
+        bounds.y = fmaxf(bounds.y, block.second.y + 2 * scene->kernel);
+        bounds.z = fmaxf(bounds.z, block.second.z + 2 * scene->kernel);
+    }
+    if (scene->x <= 0) scene->x = bounds.x;
+    if (scene->y <= 0) scene->y = bounds.y;
+    if (scene->z <= 0) scene->z = bounds.z;
+    double cells = 1;
+    for (float side : {scene->x, scene->y, scene->z})
+    {
+        const double dim = std::ceil(side / scene->kernel);
+        if (!std::isfinite(dim) || dim < 1 || dim > 16384)
+            throw std::runtime_error("Invalid grid extent.");
+        cells *= dim;
+    }
+    if (cells * 64 + 1 > INT_MAX)
+        throw std::runtime_error("Scene exceeds 32-bit micro-cell offsets.");
 
 
     sys_para.to = 0.0000005;
     sys_para.limita = 0.0005;
 
-    sys_para.viscosity1 = 6.5f;
-    sys_para.viscosity2 = 6.5f;
+    sys_para.viscosity1 = scene->viscosity;
+    sys_para.viscosity2 = scene->viscosity;
 
 
-    sys_para.kernel = 0.03f;
+    sys_para.kernel = scene->kernel;
     //sys_para.kernel = 0.018f;
 	sys_para.mass = scene->mass;
     sys_para.kernel_2 = sys_para.kernel * sys_para.kernel;
@@ -118,16 +160,16 @@ inline void defaultInitializeSPHSysPara(SystemParameter &sys_para, Scene *scene)
                                    (int)ceil(sys_para.world_size.z / sys_para.cell_size));
 
     sys_para.gravity = make_float3(0.0f, -9.8f, 0.0f);
-    sys_para.wall_damping = -0.5f;
+    sys_para.wall_damping = scene->wall_damping;
 
 
-    sys_para.rest_density = 1000.0f;
-    sys_para.rest_density1 = 1000.0f;
-    sys_para.rest_density2 = 1000.0f;
+    sys_para.rest_density = scene->rest_density;
+    sys_para.rest_density1 = scene->rest_density;
+    sys_para.rest_density2 = scene->rest_density;
 
-    sys_para.gas_constant = 1.0f;
-    sys_para.viscosity = 6.5f;
-    sys_para.time_step = 0.003f;
+    sys_para.gas_constant = scene->gas_constant;
+    sys_para.viscosity = scene->viscosity;
+    sys_para.time_step = scene->time_step;
     sys_para.surface_normal = 0.1f;
     sys_para.surface_coe = 0.2f;
 
@@ -138,8 +180,12 @@ inline void defaultInitializeSPHSysPara(SystemParameter &sys_para, Scene *scene)
     sys_para.grad_poly6 = -945 / (32 * M_PI * pow(sys_para.kernel, 9));
     sys_para.lplc_poly6 = 945 / (8 * M_PI * pow(sys_para.kernel, 9));
     sys_para.self_density = sys_para.mass * sys_para.poly6_value * pow(sys_para.kernel, 6);
-    sys_para.self_lplc_color = sys_para.lplc_poly6 * sys_para.mass * sys_para.kernel_2 * (0 - 3 / 4 * sys_para.kernel_2);
+    sys_para.self_lplc_color = sys_para.lplc_poly6 * sys_para.mass * sys_para.kernel_2 * (0 - 0.75f * sys_para.kernel_2);
 
+    if (!std::isnormal(sys_para.self_density) ||
+        !std::isnormal(1.0f / sys_para.rest_density) ||
+        !std::isfinite(sys_para.spiky_value) || !std::isfinite(sys_para.lplc_poly6))
+        throw std::runtime_error("Scene coefficients exceed the supported FP32 range.");
     sys_para.bound_interval = sys_para.kernel;
     sys_para.bound_min = make_float3(sys_para.bound_interval, sys_para.bound_interval, sys_para.bound_interval);
     sys_para.bound_max = make_float3(sys_para.world_size.x - sys_para.bound_interval,
@@ -157,6 +203,7 @@ inline void defaultInitializeSPHSysPara(SystemParameter &sys_para, Scene *scene)
 
 
 
+#if !GSPH_HEADLESS
 void setOrthographicProjection(GLdouble w, GLdouble h)
 {
     glMatrixMode(GL_PROJECTION);
@@ -183,25 +230,33 @@ void renderBitmapString(float x, float y, float z, void *font, const std::string
     }
 }
 
+#endif
+
 /****************************** HybridSystem ******************************/
 
-HybridSystem::HybridSystem(const float3 &real_world_side, const float3 &sim_origin)
+HybridSystem::HybridSystem(const float3 &real_world_side, const float3 &sim_origin,
+                           const std::string &scene_file, bool benchmark)
+    : benchmark_mode_(benchmark)
 {
 	Scene scene;
-    defaultInitializeSPHSysPara(sys_para_, &scene);
+    defaultInitializeSPHSysPara(sys_para_, &scene, scene_file);
     sys_para_.sim_ratio = make_float3(real_world_side.x / sys_para_.world_size.x,
                                       real_world_side.y / sys_para_.world_size.y,
                                       real_world_side.z / sys_para_.world_size.z);
     sys_para_.sim_origin = sim_origin;
 
-	initializeScene(kDefaultSceneFileName, scene);
+	initializeScene(scene_file, scene);
 
     initializeKernel();
 
-    // render 
-    particle_texture_.loadPNG("ball32.png");
-    glGenBuffers(1, &position_vbo_);
-    glGenBuffers(1, &color_vbo_);
+#if !GSPH_HEADLESS
+    if (!benchmark_mode_)
+    {
+        particle_texture_.loadPNG("ball32.png");
+        glGenBuffers(1, &position_vbo_);
+        glGenBuffers(1, &color_vbo_);
+    }
+#endif
 
     get_detailed_time_ = true;
     generate_mesh_ = false;
@@ -210,6 +265,13 @@ HybridSystem::HybridSystem(const float3 &real_world_side, const float3 &sim_orig
 
 HybridSystem::~HybridSystem()
 {
+#if !GSPH_HEADLESS
+    if (position_vbo_) glDeleteBuffers(1, &position_vbo_);
+    if (color_vbo_) glDeleteBuffers(1, &color_vbo_);
+    const GLuint texture = particle_texture_.get_texture();
+    if (texture) glDeleteTextures(1, &texture);
+#endif
+    delete arrangement_;
     resetBuffer(0);
     releaseKernel();
 }
@@ -222,7 +284,6 @@ void HybridSystem::tick()
 	tt++;
     HighResolutionTimerForWin timer;
     timer.set_start();
-    static int step = 0;
     cudaEvent_t start, end0, end1, end2, end3; //sf 记录时间
     if (get_detailed_time_)
     {
@@ -234,7 +295,6 @@ void HybridSystem::tick()
     }
     static float tot_pres = 0.0f, tot_forc = 0.0f, tot_tot = 0.0f;
     int *d_index = arrangement_->getDevCellIndex();
-    int *offset_data = arrangement_->getDevOffsetData();
     int *cell_offset = arrangement_->getDevCellOffset();
 
 	int *cell_offsetM = arrangement_->getDevCellOffsetM();
@@ -245,6 +305,7 @@ void HybridSystem::tick()
     //arrangement_->sortParticles();
 
     middle = arrangement_->arrangeHybridMode9M();
+    tra_count_ = middle;
 //    arrangement_->CountingSortCUDA();
 //    arrangement_->assignTasksFixedCTA();
 
@@ -271,9 +332,18 @@ void HybridSystem::tick()
     if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(end3));
 
     //sf 将数据复制回host
-    CUDA_SAFE_CALL(cudaMemcpy(host_buff_.get_buff_list().final_position, device_buff_.get_buff_list().final_position, nump_ * sizeof(float3), cudaMemcpyDeviceToHost));
-    CUDA_SAFE_CALL(cudaMemcpy(host_buff_.get_buff_list().color, device_buff_.get_buff_list().color, nump_ * sizeof(uint), cudaMemcpyDeviceToHost));
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
+    if (benchmark_mode_)
+    {
+        if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventSynchronize(end3));
+    }
+#if !GSPH_HEADLESS
+    else
+    {
+        CUDA_SAFE_CALL(cudaMemcpy(host_buff_.get_buff_list().final_position, device_buff_.get_buff_list().final_position, nump_ * sizeof(float3), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaMemcpy(host_buff_.get_buff_list().color, device_buff_.get_buff_list().color, nump_ * sizeof(uint), cudaMemcpyDeviceToHost));
+        CUDA_SAFE_CALL(cudaDeviceSynchronize());
+    }
+#endif
 
     timer.set_end();
 
@@ -297,11 +367,7 @@ void HybridSystem::tick()
         CUDA_SAFE_CALL(cudaEventDestroy(end2));
         CUDA_SAFE_CALL(cudaEventDestroy(end3));
     }
-    ++step;
-    loop = step;
-    if (loop > 640) {
-  //      exit(0);
-    }
+    ++loop;
 }
 
 //sf 初始化场景
@@ -313,7 +379,34 @@ void HybridSystem::initializeScene(const std::string &file_name, Scene scene)
     sys_para_.mass = scene.mass;
     transSysParaToDevice(&sys_para_);
 
-    resetBuffer(scene.recomm_nump);
+    // Count with the original float increments so undersized hints cannot
+    // trigger a partial reallocation. No part of this runs inside tick().
+    const float spacing = sys_para_.kernel * scene.interval;
+    auto samples = [spacing](float first, float end) {
+        if (!std::isfinite(first) || !std::isfinite(end))
+            throw std::runtime_error("Non-finite fluid block.");
+        unsigned int count = 0;
+        for (float x = first; x < end; x += spacing)
+        {
+            if (x + spacing <= x)
+                throw std::runtime_error("Particle spacing is below float precision.");
+            ++count;
+        }
+        return count;
+    };
+    unsigned int count = 0;
+    for (const auto &range : scene.fluid_blocks)
+    {
+        const auto nx = samples(range.first.x, range.second.x);
+        const auto ny = samples(range.first.y, range.second.y);
+        const auto nz = samples(range.first.z, range.second.z);
+        const auto xy = static_cast<unsigned long long>(nx) * ny;
+        if (nz && xy > (INT_MAX - 64u - count) / nz)
+            throw std::runtime_error("Particle count exceeds signed indexing.");
+        count += static_cast<unsigned int>(xy * nz);
+    }
+    if (!count) throw std::runtime_error("Scene generated 0 particles: " + file_name);
+    resetBuffer(count);
     particle_interval = scene.interval;
     int t = 0;
     for (const auto &range : scene.fluid_blocks)
@@ -451,6 +544,7 @@ void HybridSystem::insertParticles(unsigned int type)
     }
 }
 
+#if !GSPH_HEADLESS
 void HybridSystem::drawParticles(float rad, int size)
 {
     glEnable(GL_BLEND);
@@ -511,7 +605,7 @@ int cftn = 0;
 float pre = 0;
 float tot = 0;
 float fore = 0;
-std::ofstream outtt("combine666666666666666666666666666666666.txt");
+
 void HybridSystem::drawInfo(GLdouble w, GLdouble h)
 {
     float x = 20, y = 20, delta_y = 20;
@@ -534,7 +628,7 @@ void HybridSystem::drawInfo(GLdouble w, GLdouble h)
     if (acc_time > 100.0f) {
         time = 1000 * frame / acc_time; frame = 0; acc_time = 0.0f;
     }
-    float xixi = float(1000.0f / total_time_);
+    float xixi = total_time_ > 0 ? 1000.0f / total_time_ : 0.0f;
 
 	if (tt > 10&&tt<631){
         cftn++;
@@ -544,7 +638,7 @@ void HybridSystem::drawInfo(GLdouble w, GLdouble h)
         if (tt == 630) {
             float outv1 = pre / cftn;
             float outv2 = fore / cftn;
-            outtt << outv1 << "   " << outv2 << "   " << outv1 + outv2 << std::endl;
+            std::cout << "Mean grid and solver time: " << outv1 + outv2 << " ms\n";
         }
 	}
 //	std::cout << tt << std::endl;
@@ -584,6 +678,8 @@ void HybridSystem::drawInfo(GLdouble w, GLdouble h)
 
     restorePerspectiveProjection();
 }
+
+#endif
 
 void HybridSystem::resetBuffer(uint nump)
 {

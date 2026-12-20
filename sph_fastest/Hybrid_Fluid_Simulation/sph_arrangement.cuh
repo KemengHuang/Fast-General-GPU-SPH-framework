@@ -110,7 +110,7 @@ private:
 
     int* d_p_offset_p;
 
-    int* d_cell_offset_data;
+    int* d_cell_offset_data = nullptr;
 
     int *d_start_index_;            // [numc]device buffer, cell start index
     int *d_end_index_;              // [numc]device buffer, cell end index
