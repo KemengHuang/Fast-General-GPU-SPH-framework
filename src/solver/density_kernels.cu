@@ -321,6 +321,7 @@ void accumulateDensityNeighborBatchTail(
 template <bool kSmsOnly>
 __global__ __launch_bounds__(kHybridBlockThreads, 1536 / kHybridBlockThreads)
 void computeDensityHybridKernel(
+    SearchGrid search,
     int *__restrict__ micro_cell_offsets, ParticleIdxRange tra_range,
     ParticleBufferList buffers, int *__restrict__ compact_indices,
     int *__restrict__ cell_offsets,
@@ -356,16 +357,14 @@ void computeDensityHybridKernel(
             self_data.pos = __ldg(&buffers.position_d[self_idx]);
             self_data.pos.w = 0;
 
-            const ushort3 micro_cell = ParticlePos2CellPosM(
-                self_data.pos, kDevSysPara.inv_cell_size,
-                kDevSysPara.grid_size);
+            const ushort3 micro_cell = search.microCell(self_data.pos, kDevSysPara.inv_cell_size);
             const ushort3 coarse_cell = calCI(micro_cell);
 #if GSPH_USE_REGISTER_SMS
             const float cell_size = kDevSysPara.cell_size;
             const float inv_cell_size = kDevSysPara.inv_cell_size;
             const float eps_r2 = kDevSysPara.kernel_2 * 1.0001f + 1e-12f;
             const float eps_d = cell_size * 1e-4f;
-            const ushort3 grid_size = kDevSysPara.grid_size;
+            const ushort3 grid_size = search.size;
             #pragma unroll 1
             for (int dz = -1; dz <= 1; ++dz)
             {
@@ -379,7 +378,7 @@ void computeDensityHybridKernel(
                     const ParticleIdxRange neighbor_range =
                         findTraNeighborParticleRangeSpherical(
                             micro_cell_offsets, self_data.pos, coarse_cell,
-                            ny, nz, grid_size, cell_size, inv_cell_size,
+                            ny, nz, search, cell_size, inv_cell_size,
                             eps_r2, eps_d);
                     knComputeCellDensityTRA9(
                         buffers, &self_data, neighbor_range.begin,
@@ -396,7 +395,7 @@ void computeDensityHybridKernel(
                         micro_cell_offsets, cell_offsets,
                         cell_particle_counts, coarse_cell,
                         local_micro_x, neighbor_row % 3 - 1,
-                        neighbor_row / 3 - 1, kDevSysPara.grid_size);
+                        neighbor_row / 3 - 1, search.size);
                 knComputeCellDensityTRA9(
                     buffers, &self_data, neighbor_range.begin,
                     neighbor_range.end - neighbor_range.begin);
@@ -493,7 +492,7 @@ void computeDensityHybridKernel(
             SmsWarpSharedNeighborStream stream;
             stream.initialize(
                 bmin, bmax, my_rows, micro_cell_offsets, cell_pos,
-                kDevSysPara.grid_size, kDevSysPara.cell_size,
+                search, kDevSysPara.cell_size,
                 kDevSysPara.inv_cell_size, kernel_h2);
 
             int staged = 0;
@@ -532,7 +531,7 @@ void computeDensityHybridKernel(
             : task.paired_bounds;
         __shared__ SimDenSharedData128 shared_data;
         shared_data.initialize(iteration_bounds, is_same != 0, micro_cell_offsets,
-                               cell_pos, kDevSysPara.grid_size);
+                               cell_pos, search.size);
         SimDenSharedData128::Cursor cursor;
         while (true)
         {
@@ -579,7 +578,7 @@ void computeDensityHybridKernel(
 }
 
 void launchDensityHybridKernel(
-    int block_count, bool sms_only, int *micro_cell_offsets,
+    SearchGrid search, int block_count, bool sms_only, int *micro_cell_offsets,
     ParticleIdxRange tra_range, ParticleBufferList buffers,
     int *compact_indices, int *cell_offsets, int *cell_particle_counts,
     const BlockTask *block_tasks, const int *device_sms_task_count,
@@ -588,14 +587,14 @@ void launchDensityHybridKernel(
     if (sms_only)
     {
         computeDensityHybridKernel<true><<<block_count, kHybridBlockThreads>>>(
-            micro_cell_offsets, tra_range, buffers, compact_indices,
+            search, micro_cell_offsets, tra_range, buffers, compact_indices,
             cell_offsets, cell_particle_counts, block_tasks,
             device_sms_task_count, device_middle, sms_self_indices);
     }
     else
     {
         computeDensityHybridKernel<false><<<block_count, kHybridBlockThreads>>>(
-            micro_cell_offsets, tra_range, buffers, compact_indices,
+            search, micro_cell_offsets, tra_range, buffers, compact_indices,
             cell_offsets, cell_particle_counts, block_tasks,
             device_sms_task_count, device_middle, sms_self_indices);
     }

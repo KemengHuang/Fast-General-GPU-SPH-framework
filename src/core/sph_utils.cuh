@@ -16,9 +16,9 @@
 
 // When 1, the hybrid density/force kernels read the TRA/SMS split point and the
 // SMS task count from device memory and are launched with a conservatively
-// over-provisioned grid (excess blocks exit immediately), so a simulation frame
-// needs no host-side synchronization. When 0 (default), the host reads the two
-// scalars back once per frame with one event wait and launches exact grids.
+// over-provisioned grid (excess blocks exit immediately). Adaptive search then
+// needs a separate bounds readback. When 0 (default), the host reads task counts
+// and optional bounds together with one event wait and launches exact grids.
 // Measured on RTX 4090 with 3.94M particles, the exact-grid path is slightly
 // faster (~2%): scheduling the ~200k over-provisioned blocks costs more than
 // the single mid-frame sync does.

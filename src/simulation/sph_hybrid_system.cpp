@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <stdexcept>
@@ -25,6 +26,26 @@
 #include "core/runtime_path.h"
 #include "core/sph_utils.cuh"
 #include "solver/kernel_dispatch.cuh"
+#if GSPH_KERNEL_TIMING
+#include "gpu_timing.h"
+#define GPU_MARK(name) timing::phase(timing::name)
+#else
+#define GPU_MARK(name) ((void)0)
+#endif
+#if GSPH_COMPARE_REPLAY
+#include "replay.h"
+#endif
+#if GSPH_COMPARE_CSR
+#include "cunsearch/system.h"
+#elif GSPH_HIPRT_OPTIX
+#include "hiprt/system.h"
+#elif GSPH_GRANIT
+#include "granit/granit.h"
+#elif GSPH_DXR
+#include "dxr/dxr.h"
+#elif GSPH_RTNN
+#include "rtnn.h"
+#endif
 
 
 namespace sph
@@ -217,9 +238,11 @@ void initializeSPHParameters(SystemParameter &sys_para, Scene &scene,
     const ushort3 grid = make_ushort3(gridDimension(scene.x, scene.kernel),
                                       gridDimension(scene.y, scene.kernel),
                                       gridDimension(scene.z, scene.kernel));
+#if !GSPH_ADAPTIVE_GRID
     const std::uint64_t cells = static_cast<std::uint64_t>(grid.x) * grid.y * grid.z;
     if (cells * 64 + 1 > INT_MAX)
         throw std::runtime_error("Scene grid exceeds 32-bit micro-cell offsets: " + scene_file);
+#endif
     sys_para.grid_size = grid;
 
     sys_para.gravity = make_float3(0.0f, -9.8f, 0.0f);
@@ -320,6 +343,9 @@ HybridSystem::~HybridSystem()
     shutdownGraphics();
 #endif
     destroyPersistentCudaResources();
+#if GSPH_RTNN || GSPH_DXR || GSPH_GRANIT || GSPH_HIPRT_OPTIX || GSPH_COMPARE_CSR
+    comparison_.reset();
+#endif
     arrangement_.reset();
     resetBuffer(0);
     releaseKernel();
@@ -333,24 +359,33 @@ void HybridSystem::tick(bool single_step)
     {
         createPersistentCudaResources();
     }
+#if GSPH_RTNN || GSPH_DXR || GSPH_GRANIT || GSPH_HIPRT_OPTIX || GSPH_COMPARE_CSR
+    if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[0]));
+    GPU_MARK(Prepare);
+    comparison_->arrange(device_buff_, device_buff_temp_);
+    if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[1]));
+    GPU_MARK(Density);
+    comparison_->density();
+    if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[2]));
+    GPU_MARK(Force);
+    comparison_->force();
+#else
+    if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[0]));
+
+    GPU_MARK(Prepare);
+    arrangement_->arrangeHybridFrame();
+    // An expanding search window may have grown the backing allocation.
+    const auto search = arrangement_->searchGrid();
     int *compact_indices = arrangement_->getDevCellIndex();
     int *cell_offsets = arrangement_->getDevCellOffset();
     int *micro_cell_offsets = arrangement_->getDevCellOffsetM();
     int *cell_particle_counts = arrangement_->getDevCellNumP();
-    if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[0]));
-
-    arrangement_->arrangeHybridFrame();
 
 #if HYBRID_DEVICE_GRID_SIZING
     // TRA particles occupy [0, middle) of the compaction index. The physics kernels
-    // read the actual split point from device memory, so the upper bound suffices
-    // here and no host readback is needed.
+    // read the split point from device memory without a task-count readback.
     ParticleIdxRange tra_range(0, nump_);
-    // Safe upper bound on the SMS task count: one task per 32 particles plus at
-    // most one partial task per cell.
-    int sms_task_upper_bound = ceil_int(
-        static_cast<int>(nump_), kSmsTaskParticles)
-        + arrangement_->getNumC();
+    int sms_task_upper_bound = arrangement_->smsTaskUpperBound();
 #else
     // Host-synced sizing: middle_value_ is valid after the arrange sync.
     int middle_host = arrangement_->getTraParticleCount();
@@ -361,8 +396,9 @@ void HybridSystem::tick(bool single_step)
 #endif
     if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[1]));
 
+    GPU_MARK(Density);
     computeDensityHybrid(
-        micro_cell_offsets, tra_range, device_buff_.get_buff_list(),
+        search, micro_cell_offsets, tra_range, device_buff_.get_buff_list(),
         compact_indices, cell_offsets, cell_particle_counts,
         arrangement_->getSmsTasks(), arrangement_->getSmsTaskCount(),
         arrangement_->getDeviceSmsTaskCount(),
@@ -370,8 +406,9 @@ void HybridSystem::tick(bool single_step)
         sms_task_upper_bound, arrangement_->getSmsSelfIndices());
     if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[2]));
 
+    GPU_MARK(Force);
     computeForceHybrid(
-        micro_cell_offsets, tra_range, device_buff_.get_buff_list(),
+        search, micro_cell_offsets, tra_range, device_buff_.get_buff_list(),
         compact_indices, cell_offsets, cell_particle_counts,
         arrangement_->getSmsTasks(), arrangement_->getSmsTaskCount(),
         arrangement_->getDeviceSmsTaskCount(),
@@ -382,9 +419,12 @@ void HybridSystem::tick(bool single_step)
         arrangement_->getSameCellForceAccum()
 #endif
         );
+#endif
     if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[3]));
 
+    GPU_MARK(Integrate);
     advance(device_buff_.get_buff_list(), nump_);
+    GPU_MARK(End);
     if (get_detailed_time_) CUDA_SAFE_CALL(cudaEventRecord(tick_events_[4]));
 
 #if !GSPH_HEADLESS
@@ -412,6 +452,23 @@ void HybridSystem::tick(bool single_step)
 void HybridSystem::runBenchmark(int frames)
 {
     if (frames <= 0) return;
+#if GSPH_COMPARE_RANGE
+    if (const char *mode = std::getenv("GSPH_RANGE_ONLY"); mode && std::string(mode) == "1")
+    {
+        runRangeBenchmark(frames);
+        return;
+    }
+#endif
+#if GSPH_COMPARE_REPLAY
+    ParticleBufferObject snapshot;
+    const auto *replay = _wgetenv(L"GSPH_REPLAY");
+    if (replay)
+    {
+        snapshot.allocate(nump_, kBuffTypeDevice);
+        transferSnapshot(replay, snapshot.get_buff_list(), nump_, false);
+        std::cout << "Replaying fixed SPH input\n";
+    }
+#endif
 
     // Make sure the simulation is running and detailed timing is enabled.
     if (!is_running_) setPause();
@@ -422,6 +479,10 @@ void HybridSystem::runBenchmark(int frames)
         createPersistentCudaResources();
     }
 
+#if GSPH_KERNEL_TIMING
+    CUDA_SAFE_CALL(cudaDeviceSynchronize());
+    timing::start();
+#endif
     // Warm-up with detailed per-frame timing. The event synchronize in tick()
     // serializes CPU and GPU, so it is only used here to collect per-stage averages.
     const int warmup_frames = frames < 5 ? frames : 5;
@@ -431,6 +492,9 @@ void HybridSystem::runBenchmark(int frames)
     double total_kernel = 0.0;
     for (int i = 0; i < warmup_frames; ++i)
     {
+#if GSPH_COMPARE_REPLAY
+        if (replay) restoreSnapshot(snapshot.get_buff_list(), device_buff_.get_buff_list(), nump_);
+#endif
         tick();
         total_arrange += pre_time_;
         total_density += density_time_;
@@ -443,16 +507,43 @@ void HybridSystem::runBenchmark(int frames)
     const int measured_frames = frames - warmup_frames;
     get_detailed_time_ = false;
     HighResolutionTimerForWin bench_timer;
-    bench_timer.set_start();
-    for (int i = 0; i < measured_frames; ++i)
+    double elapsed_ms = 0.0;
+#if GSPH_COMPARE_REPLAY
+    if (replay)
     {
-        tick();
+        // Exclude input restoration and time one complete synchronized step.
+        for (int i = 0; i < measured_frames; ++i)
+        {
+            restoreSnapshot(snapshot.get_buff_list(), device_buff_.get_buff_list(), nump_);
+            bench_timer.set_start();
+            tick();
+            CUDA_SAFE_CALL(cudaDeviceSynchronize());
+            bench_timer.set_end();
+            elapsed_ms += bench_timer.get_millisecond();
+        }
     }
-    if (measured_frames > 0) CUDA_SAFE_CALL(cudaDeviceSynchronize());
-    bench_timer.set_end();
+    else
+#endif
+    {
+        bench_timer.set_start();
+        for (int i = 0; i < measured_frames; ++i)
+        {
+            tick();
+        }
+        if (measured_frames > 0) CUDA_SAFE_CALL(cudaDeviceSynchronize());
+        bench_timer.set_end();
+        elapsed_ms = bench_timer.get_millisecond();
+    }
     get_detailed_time_ = true;
+#if GSPH_COMPARE_REPLAY
+    if (const auto *path = _wgetenv(L"GSPH_CAPTURE"))
+        transferSnapshot(path, device_buff_.get_buff_list(), nump_, true);
+#endif
 
-    double elapsed_ms = bench_timer.get_millisecond();
+#if GSPH_KERNEL_TIMING
+    CUDA_SAFE_CALL(cudaDeviceSynchronize());
+    timing::finish();
+#endif
     double avg_frame = measured_frames > 0 ? elapsed_ms / measured_frames
                                            : total_kernel / warmup_frames;
     double fps = 1000.0 / avg_frame;
@@ -460,8 +551,6 @@ void HybridSystem::runBenchmark(int frames)
     // The copy and reduction happen after the measured interval.
     const BenchmarkStateChecksum checksum = computeBenchmarkStateChecksum(
         device_buff_.get_buff_list().position_d, nump_);
-    const SmsTaskPairStats sms_pair_stats =
-        arrangement_->getSmsTaskPairStats();
 
     std::cout << "\n========== Headless benchmark (" << measured_frames
               << " measured + " << warmup_frames
@@ -475,6 +564,18 @@ void HybridSystem::runBenchmark(int frames)
               << checksum.inverse_density << ", "
               << checksum.weighted_position << "\n";
     std::cout << std::setprecision(6);
+#if GSPH_RTNN || GSPH_DXR || GSPH_GRANIT || GSPH_HIPRT_OPTIX || GSPH_COMPARE_CSR
+    comparison_->report();
+#else
+    const auto window = arrangement_->searchGrid();
+    const auto world = sys_para_.grid_size;
+    std::cout << "Search grid: " << (GSPH_ADAPTIVE_GRID ? "adaptive" : "fixed")
+              << " world=" << world.x << ',' << world.y << ',' << world.z
+              << " origin=" << window.origin.x << ',' << window.origin.y << ',' << window.origin.z
+              << " size=" << window.size.x << ',' << window.size.y << ',' << window.size.z
+              << " capacity=" << arrangement_->gridCapacity() << '\n'
+              << "Search grid retries: " << arrangement_->gridRetries() << '\n';
+    const SmsTaskPairStats sms_pair_stats = arrangement_->getSmsTaskPairStats();
     std::cout << "Hybrid split: " << sms_pair_stats.tra_particles
               << " TRA particles, " << sms_pair_stats.sms_tasks
               << " SMS tasks\n";
@@ -490,6 +591,7 @@ void HybridSystem::runBenchmark(int frames)
               << ", widened: "
               << sms_pair_stats.widened_is_same_pairs
               << ")\n";
+#endif
     std::cout << "Per-stage averages (CUDA events, warm-up frames):\n";
     std::cout << "  arrange/grid : " << (total_arrange / warmup_frames) << " ms\n";
     std::cout << "  density      : " << (total_density / warmup_frames) << " ms\n";
@@ -534,9 +636,13 @@ void HybridSystem::initializeScene(const std::string &file_name, const Scene &sc
         nump_ += block.dims.x * block.dims.y * block.dims.z;
     }
     std::cout << "Number of particles: " << nump_ << std::endl;
+#if GSPH_RTNN || GSPH_DXR || GSPH_GRANIT || GSPH_HIPRT_OPTIX || GSPH_COMPARE_CSR
+    comparison_ = std::make_unique<ComparisonSystem>(nump_, sys_para_);
+#else
     arrangement_ = std::make_unique<Arrangement>(
         device_buff_, device_buff_temp_, nump_, buff_capacity_,
         sys_para_.inv_cell_size, sys_para_.grid_size);
+#endif
 }
 
 void HybridSystem::initializeScene2(const std::string &file_name)

@@ -1,0 +1,7 @@
+workload,round,backend,iterations,measured,particles,ms,final_directed_neighbors,final_retraced_queries,sum_x,sum_y,sum_z,sum_inverse_density,weighted_position
+range_transposed,1,grid,15,10,3944312,736.988,4648786440,,,,,,
+range_transposed,1,first_hit_list,15,10,3944312,209.58,4648786440,,,,,,
+range_transposed,1,morton_list,15,10,3944312,215.946,4648786440,,,,,,
+range_transposed,2,morton_list,15,10,3944312,216.401,4648786440,,,,,,
+range_transposed,2,first_hit_list,15,10,3944312,210.245,4648786440,,,,,,
+range_transposed,2,grid,15,10,3944312,740.238,4648786440,,,,,,

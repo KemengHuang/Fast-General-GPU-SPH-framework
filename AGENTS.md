@@ -186,16 +186,24 @@ Default paths are defined in:
   `get_detailed_time_` for maximum throughput.
 - **The leftover benchmark file** (`combine666...txt`) and its locked file handle were removed;
   the file is no longer opened at startup.
-- **Per-frame scalar D2H data is contiguous and overlapped with tail setup.** `d_hybrid_counts_`
-  stores `[d_middle_value_, d_num_cta_, d_num_sms_cells_]`; the first two ints are copied to
-  pinned `h_hybrid_counts_pinned_` with a single 8-byte `cudaMemcpyAsync` + `counts_ready_event_`
-  recorded immediately before enqueuing `judgeTask` and `knBuildHilbertSmsIndices`, hiding PCIe
-  D2H and host wakeup latency behind GPU execution. Do not split this back into two transfers.
+- **Adaptive search grid (`GSPH_ADAPTIVE_GRID=ON`).** Keep world-space particle positions,
+  `kDevSysPara.grid_size` and wall bounds fixed. `SearchGrid` supplies a coarse-cell origin and
+  local dimensions. Quantize before subtracting the origin. Restore global integer coordinates
+  before multiplying by cell size for geometric culling. Validate the outer layer before physics.
+  `d_cell_offset_M` owns all coarse grid views. Obtain the pointers after `arrangeHybridFrame()`
+  because an expanding window may move them.
+- **Scalar D2H data is contiguous and overlapped with tail setup.** The first three slots in
+  `d_hybrid_counts_` store TRA count, SMS task count and active SMS cells. Adaptive mode adds
+  six extrema and a scratch area for warp reductions. Read the first nine ints (36 bytes) in
+  adaptive mode or the first two (8 bytes) in fixed mode with a single asynchronous copy to
+  pinned `h_hybrid_counts_pinned_`. Record `counts_ready_event_` before `judgeTask` and
+  `knBuildHilbertSmsIndices` so the host wakeup overlaps GPU work.
 - **Hybrid kernel launch sizing.** The density/force hybrid kernels read the TRA/SMS split
   point (`d_middle_value_`) and the SMS task count (`d_num_cta_`) directly from device memory
   and size their own branch split; the CMake option `HYBRID_DEVICE_GRID_SIZING`
   selects the host-side strategy. `0` (default) keeps one pinned async readback + event sync
-  per frame and launches exact grids; `1` over-provisions the grids and skips the sync.
+  in ordinary frames and launches exact grids. `1` over-provisions and skips the task-count
+  sync. Adaptive mode then requires a separate six-int bounds readback each step.
 - **Tuned launch bounds are enabled on the hybrid kernels:** for `GSPH_USE_REGISTER_SMS=ON`
   (`kHybridBlockThreads = 256`), density uses `__launch_bounds__(256, 6)` and force uses
   `__launch_bounds__(256, 4)`. On RTX 5090 / `sm_120`, both builds are spill-free (`STACK:0
@@ -207,7 +215,7 @@ Default paths are defined in:
   `grad_color_scale`, and `lplc_color_scale`; do not re-expand these into per-particle products
   or division.
 - **Streamlined `arrangeHybridFrame()` and reduced memory footprint (>340 MB saved).**
-  `sortParticlesMicroGrid()` uses `__match_any_sync` warp-aggregated atomics, packed 64-bit
+  `sortCurrentGrid()` uses `__match_any_sync` warp-aggregated atomics, packed 64-bit
   `uint2` `(micro_cell, offset)` pairs, in-place `cub::DeviceScan::ExclusiveSum` on
   `d_cell_offset_M` (eliminating the separate 40.3 MB `d_cell_nump_M`), and `.cs` streaming
   loads/stores in `CountingSort_Result_M` (keeping sorted `position_d` L2-resident and omitting
@@ -218,7 +226,7 @@ Default paths are defined in:
   after scatter. Only the allocation owner may be freed. Keep the next sort ordered after
   both physics passes. GUI double-buffering shares a single `color` buffer.
 - **Thrust has been removed.** All scans and legacy key/pair sorts use CUB. `Arrangement`
-  allocates one `d_cub_temp_` buffer at initialization sized to the maximum of every
+  maintains one `d_cub_temp_` buffer sized on capacity growth to the maximum of every
   `DeviceScan`/`DeviceRadixSort` request, plus persistent index alternate buffers. Do not
   reintroduce per-frame CUB temp queries/allocations or Thrust headers.
 - **The same-cell pair-force prototype is experimental and off by default.**

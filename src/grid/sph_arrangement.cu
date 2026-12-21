@@ -14,7 +14,10 @@
 #include "io/gpu_model.cuh"
 #include "core/sph_utils.cuh"
 
-#include<fstream>
+#include <algorithm>
+#include <climits>
+#include <stdexcept>
+#include <fstream>
 #include <vector>
 
 namespace sph
@@ -606,41 +609,99 @@ void countCellNum(int *hash, float4 *position, float inv_cell_size, ushort3 grid
 
 /****************************** Arrangement ******************************/
 
+// Keep task counts and the active window in one pinned readback. The six
+// extrema follow [TRA particles, SMS tasks, active SMS cells].
+#if GSPH_ADAPTIVE_GRID
+constexpr int kReadbackInts = 9;
+// A single global atomic target per axis serializes densely occupied grids.
+// Stripe across one warp, then fold the stripes in the task kernel.
+constexpr int kBoundStripes = 32;
+constexpr int kBoundSlots = 6 * kBoundStripes;
+#else
+constexpr int kReadbackInts = 2;
+#endif
+
+namespace {
+constexpr size_t kMaxCells = (INT_MAX - 1) / 64;
+
+size_t cellVolume(ushort3 size)
+{
+    return size_t(size.x) * size.y * size.z;
+}
+
+size_t taskBound(unsigned particles, size_t cells)
+{
+    // One partial task per occupied cell, at least one particle per task.
+    const size_t full = ceil_int(static_cast<int>(particles), kSmsTaskParticles);
+    return (std::min)(size_t(particles), full + cells);
+}
+
+unsigned checkedCellCount(ushort3 size)
+{
+    const size_t cells = cellVolume(size);
+    if (cells > kMaxCells)
+        throw std::runtime_error("Search grid exceeds 32-bit micro-cell offsets");
+    return static_cast<unsigned>(cells);
+}
+} // namespace
+
 Arrangement::Arrangement(ParticleBufferObject &buff_list,
                          ParticleBufferObject &buff_temp, unsigned int nump,
                          unsigned int nump_capacity, float inv_cell_size,
                          ushort3 grid_size)
     : buff_list_(buff_list), buff_temp_(buff_temp), nump_(nump),
       nump_capacity_(nump_capacity), inv_cell_size_(inv_cell_size),
-      grid_size_(grid_size)
+      world_grid_size_(grid_size), grid_size_(grid_size)
 {
-    numc_ = grid_size.x * grid_size.y * grid_size.z;
+#if !GSPH_ADAPTIVE_GRID
+    numc_ = checkedCellCount(grid_size);
+#endif
     allocateParticleStorage();
 
-    CUDA_SAFE_CALL(cudaMalloc(&d_block_reqs_, numc_ * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&d_task_array_offset_32_, numc_ * sizeof(int)));
-#if GSPH_USE_REGISTER_SMS
-    CUDA_SAFE_CALL(cudaMalloc(&d_active_sms_cells_, numc_ * sizeof(int)));
+#if GSPH_ADAPTIVE_GRID
+    constexpr int count_slots = kReadbackInts + kBoundSlots;
+#else
+    constexpr int count_slots = 3;
 #endif
-
-    CUDA_SAFE_CALL(cudaMalloc(&d_hybrid_counts_, 3 * sizeof(int)));
+    CUDA_SAFE_CALL(cudaMalloc(&d_hybrid_counts_, count_slots * sizeof(int)));
     d_middle_value_ = d_hybrid_counts_;
     d_num_cta_ = d_hybrid_counts_ + 1;
     d_num_sms_cells_ = d_hybrid_counts_ + 2;
     CUDA_SAFE_CALL(cudaMallocHost(
-        &h_hybrid_counts_pinned_, 2 * sizeof(int)));
+        &h_hybrid_counts_pinned_, kReadbackInts * sizeof(int)));
     h_middle_value_pinned_ = h_hybrid_counts_pinned_;
     h_num_cta_pinned_ = h_hybrid_counts_pinned_ + 1;
     CUDA_SAFE_CALL(cudaEventCreateWithFlags(
         &counts_ready_event_, cudaEventDisableTiming));
 
-    CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_, (numc_ + 1) * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&d_cell_nump_, numc_ * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_M, (numc_ * 64 + 1) * sizeof(int)));
+#if !GSPH_ADAPTIVE_GRID
+    reserveCells(numc_);
+#endif
+    CUDA_SAFE_CALL(cudaMemset(d_hybrid_counts_, 0, count_slots * sizeof(int)));
+}
 
+void Arrangement::reserveCells(unsigned count)
+{
+    if (count <= cell_capacity_) return;
+    const unsigned world = static_cast<unsigned>((std::min)(kMaxCells, cellVolume(world_grid_size_)));
+    const unsigned grown = cell_capacity_ + cell_capacity_ / 2;
+    cell_capacity_ = (std::min)(world, (std::max)(count, grown));
+
+    // Reuse a single high-water allocation. Only d_cell_offset_M owns
+    // storage. Leave a sentinel and align the starts of all scan arrays.
+    const size_t micro = size_t(cell_capacity_) * 64 + 32;
+    const size_t stride = (size_t(cell_capacity_) + 32) & ~size_t(31);
+    const size_t slots = micro + stride * (GSPH_USE_REGISTER_SMS ? 5 : 4);
+    if (d_cell_offset_M) CUDA_SAFE_CALL(cudaFree(d_cell_offset_M));
+    CUDA_SAFE_CALL(cudaMalloc(&d_cell_offset_M, slots * sizeof(int)));
+    d_cell_offset_ = d_cell_offset_M + micro;
+    d_cell_nump_ = d_cell_offset_ + stride;
+    d_block_reqs_ = d_cell_nump_ + stride;
+    d_task_array_offset_32_ = d_block_reqs_ + stride;
+#if GSPH_USE_REGISTER_SMS
+    d_active_sms_cells_ = d_task_array_offset_32_ + stride;
+#endif
     allocateCubTempStorage();
-
-    CUDA_SAFE_CALL(cudaMemset(d_hybrid_counts_, 0, 3 * sizeof(int)));
 }
 
 void Arrangement::allocateParticleStorage()
@@ -652,9 +713,8 @@ void Arrangement::allocateParticleStorage()
     d_index_ = reinterpret_cast<int *>(d_sort_pairs_);
     d_index_alt_ = d_index_ + nump_capacity_;
 
-    const size_t task_capacity =
-        ceil_int(static_cast<int>(nump_capacity_), kSmsTaskParticles)
-        + numc_ + kHybridSmsTasksPerBlock + kSmsTasksPerBlock;
+    const size_t task_capacity = taskBound(nump_capacity_, cellVolume(world_grid_size_))
+        + kHybridSmsTasksPerBlock + kSmsTasksPerBlock;
     CUDA_SAFE_CALL(cudaMalloc(&d_block_task_,
                               task_capacity * sizeof(BlockTask)));
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
@@ -678,6 +738,10 @@ void Arrangement::freeParticleStorage()
 
 void Arrangement::ensureLegacyBuffersAllocated()
 {
+    origin_ = {};
+    grid_size_ = world_grid_size_;
+    numc_ = checkedCellCount(grid_size_);
+    reserveCells(numc_);
     if (!d_hash_)
         CUDA_SAFE_CALL(cudaMalloc(&d_hash_, nump_capacity_ * sizeof(int)));
     if (!hashp)
@@ -715,8 +779,6 @@ Arrangement::~Arrangement()
         counts_ready_event_ = nullptr;
     }
     if (cell_type) CUDA_SAFE_CALL(cudaFree(cell_type));
-    if (d_task_array_offset_32_) CUDA_SAFE_CALL(cudaFree(d_task_array_offset_32_));
-    if (d_active_sms_cells_) CUDA_SAFE_CALL(cudaFree(d_active_sms_cells_));
     freeParticleStorage();
     if (d_p_offset_) CUDA_SAFE_CALL(cudaFree(d_p_offset_));
     if (d_p_offset_p) CUDA_SAFE_CALL(cudaFree(d_p_offset_p));
@@ -725,7 +787,6 @@ Arrangement::~Arrangement()
     if (d_hash_p) CUDA_SAFE_CALL(cudaFree(d_hash_p));
     if (d_start_index_) CUDA_SAFE_CALL(cudaFree(d_start_index_));
     if (d_end_index_) CUDA_SAFE_CALL(cudaFree(d_end_index_));
-    if (d_block_reqs_) CUDA_SAFE_CALL(cudaFree(d_block_reqs_));
     if (d_breqs_offset_) CUDA_SAFE_CALL(cudaFree(d_breqs_offset_));
     if (d_num_block_) CUDA_SAFE_CALL(cudaFree(d_num_block_));
     if (d_hybrid_counts_) CUDA_SAFE_CALL(cudaFree(d_hybrid_counts_));
@@ -740,8 +801,6 @@ Arrangement::~Arrangement()
     h_num_cta_pinned_ = nullptr;
     if (cell_num_two) CUDA_SAFE_CALL(cudaFree(cell_num_two));
 
-    if (d_cell_offset_) CUDA_SAFE_CALL(cudaFree(d_cell_offset_));
-    if (d_cell_nump_) CUDA_SAFE_CALL(cudaFree(d_cell_nump_));
     if (d_cell_offset_M) CUDA_SAFE_CALL(cudaFree(d_cell_offset_M));
     d_cell_offset_M = nullptr;
 
@@ -768,10 +827,10 @@ void Arrangement::allocateCubTempStorage()
 
     CUDA_SAFE_CALL(cub::DeviceScan::ExclusiveSum(
         nullptr, bytes_for_cell_scan, d_cell_offset_M, d_cell_offset_M,
-        numc_ * 64 + 1));
+        cell_capacity_ * 64 + 1));
     CUDA_SAFE_CALL(cub::DeviceScan::ExclusiveSum(
         nullptr, bytes_for_task_scan, d_block_reqs_,
-        d_task_array_offset_32_, numc_));
+        d_task_array_offset_32_, cell_capacity_));
     CUDA_SAFE_CALL(cub::DeviceRadixSort::SortKeys(
         nullptr, bytes_for_key_sort, null_keys, null_keys,
         particle_capacity));
@@ -779,13 +838,10 @@ void Arrangement::allocateCubTempStorage()
         nullptr, bytes_for_pair_sort, null_keys, null_keys,
         d_index_, d_index_alt_, particle_capacity));
 
-    cub_temp_bytes_ = bytes_for_cell_scan;
-    if (cub_temp_bytes_ < bytes_for_task_scan)
-        cub_temp_bytes_ = bytes_for_task_scan;
-    if (cub_temp_bytes_ < bytes_for_key_sort)
-        cub_temp_bytes_ = bytes_for_key_sort;
-    if (cub_temp_bytes_ < bytes_for_pair_sort)
-        cub_temp_bytes_ = bytes_for_pair_sort;
+    const size_t required = (std::max)({bytes_for_cell_scan, bytes_for_task_scan,
+                                        bytes_for_key_sort, bytes_for_pair_sort});
+    if (required <= cub_temp_bytes_) return;
+    cub_temp_bytes_ = required;
 
     if (d_cub_temp_) CUDA_SAFE_CALL(cudaFree(d_cub_temp_));
     CUDA_SAFE_CALL(cudaMalloc(&d_cub_temp_, cub_temp_bytes_));
@@ -985,6 +1041,122 @@ __device__ __forceinline__ int findMicroCellForParticle(
     return lo;
 }
 
+#if GSPH_ADAPTIVE_GRID
+// Bounds are six non-negative maxima. A reversed coordinate gives the
+// minimum, so the same zero initialization works for both ends of each axis.
+template<int Stride = 1>
+__device__ __forceinline__ void includeCells(
+    int *bounds, ushort3 dims, ushort3 first, ushort3 last)
+{
+    int lx = int(dims.x) - 1 - first.x;
+    int ly = int(dims.y) - 1 - first.y;
+    int lz = int(dims.z) - 1 - first.z;
+    int hx = last.x, hy = last.y, hz = last.z;
+#if __CUDA_ARCH__ >= 800
+    const unsigned mask = __activemask();
+    lx = __reduce_max_sync(mask, lx);
+    ly = __reduce_max_sync(mask, ly);
+    lz = __reduce_max_sync(mask, lz);
+    hx = __reduce_max_sync(mask, hx);
+    hy = __reduce_max_sync(mask, hy);
+    hz = __reduce_max_sync(mask, hz);
+    if ((threadIdx.x & 31) != __ffs(mask) - 1) return;
+#endif
+    atomicMax(bounds + 0 * Stride, lx);
+    atomicMax(bounds + 1 * Stride, ly);
+    atomicMax(bounds + 2 * Stride, lz);
+    atomicMax(bounds + 3 * Stride, hx);
+    atomicMax(bounds + 4 * Stride, hy);
+    atomicMax(bounds + 5 * Stride, hz);
+}
+
+// Bootstrap and recovery only. Min/max commute with the clamped, monotone
+// global micro-cell conversion used by the histogram and TRA traversal.
+__global__ void knMeasureGrid(const float4 *__restrict__ positions, int count,
+                              float inv_cell, ushort3 world, int *bounds)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= count) return;
+    float4 lo = __ldg(positions + tid), hi = lo;
+    for (unsigned i = tid + gridDim.x * blockDim.x; i < unsigned(count);
+         i += gridDim.x * blockDim.x)
+    {
+        const float4 p = __ldg(positions + i);
+        lo.x = fminf(lo.x, p.x); hi.x = fmaxf(hi.x, p.x);
+        lo.y = fminf(lo.y, p.y); hi.y = fmaxf(hi.y, p.y);
+        lo.z = fminf(lo.z, p.z); hi.z = fmaxf(hi.z, p.z);
+    }
+    const ushort3 a = ParticlePos2CellPosM(lo, inv_cell, world);
+    const ushort3 b = ParticlePos2CellPosM(hi, inv_cell, world);
+    includeCells(bounds, world, make_ushort3(a.x >> 2, a.y >> 2, a.z >> 2),
+                                make_ushort3(b.x >> 2, b.y >> 2, b.z >> 2));
+}
+
+SearchGrid Arrangement::occupiedWindow() const
+{
+    const int *limits = h_hybrid_counts_pinned_ + 3;
+    // One layer for the neighbor stencil and one for particle motion.
+    SearchGrid window{};
+    auto fit = [&](int padding, int axis, int origin, int size, int world,
+                   unsigned short &first, unsigned short &length)
+    {
+        const int lo = origin + size - 1 - limits[axis];
+        const int hi = origin + limits[axis + 3];
+        first = static_cast<unsigned short>((std::max)(0, lo - padding));
+        const int end = (std::min)(world, hi + 1 + padding);
+        length = static_cast<unsigned short>(end - first);
+    };
+    // Optional margins must not push an otherwise valid scan past INT_MAX.
+    for (int padding = 2; padding >= 0; --padding)
+    {
+        fit(padding, 0, origin_.x, grid_size_.x, world_grid_size_.x, window.origin.x, window.size.x);
+        fit(padding, 1, origin_.y, grid_size_.y, world_grid_size_.y, window.origin.y, window.size.y);
+        fit(padding, 2, origin_.z, grid_size_.z, world_grid_size_.z, window.origin.z, window.size.z);
+        if (cellVolume(window.size) <= kMaxCells) break;
+    }
+    return window;
+}
+
+bool Arrangement::touchesInteriorEdge() const
+{
+    // Out-of-window points were clamped to a boundary cell. A non-empty
+    // boundary is therefore sufficient to detect every escaped particle.
+    const int *limits = h_hybrid_counts_pinned_ + 3;
+    auto touched = [&](int axis, int origin, int size, int world)
+    {
+        return (origin > 0 && limits[axis] == size - 1)
+            || (origin + size < world && limits[axis + 3] == size - 1);
+    };
+    return touched(0, origin_.x, grid_size_.x, world_grid_size_.x)
+        || touched(1, origin_.y, grid_size_.y, world_grid_size_.y)
+        || touched(2, origin_.z, grid_size_.z, world_grid_size_.z);
+}
+
+void Arrangement::measureGrid()
+{
+    constexpr int threads = 256;
+    const int blocks = (std::min)(1024, ceil_int(static_cast<int>(nump_), threads));
+    CUDA_SAFE_CALL(cudaMemsetAsync(d_hybrid_counts_ + 3, 0, 6 * sizeof(int)));
+    knMeasureGrid<<<blocks, threads>>>(buff_list_.get_buff_list().position_d,
+        static_cast<int>(nump_), inv_cell_size_, world_grid_size_, d_hybrid_counts_ + 3);
+    CUDA_SAFE_CALL(cudaGetLastError());
+    CUDA_SAFE_CALL(cudaMemcpyAsync(h_hybrid_counts_pinned_ + 3, d_hybrid_counts_ + 3,
+                                  6 * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_SAFE_CALL(cudaEventRecord(counts_ready_event_));
+    CUDA_SAFE_CALL(cudaEventSynchronize(counts_ready_event_));
+    origin_ = {};
+    grid_size_ = world_grid_size_;
+    next_grid_ = occupiedWindow();
+}
+
+void Arrangement::selectGrid(SearchGrid grid)
+{
+    origin_ = grid.origin;
+    grid_size_ = grid.size;
+    numc_ = checkedCellCount(grid_size_);
+}
+#endif
+
 __global__
 void knBuildCoarseCellsAndBlockReqs(
     const int *__restrict__ micro_cell_offsets,
@@ -1029,6 +1201,11 @@ void knBuildCoarseCellsAndBlockReqs(
     const int x = idx % grid_x;
     const int yz = idx / grid_x;
     const int y = yz % grid_y;
+#if GSPH_ADAPTIVE_GRID && !HYBRID_DEVICE_GRID_SIZING
+    const ushort3 cell = make_ushort3(x, y, yz / grid_y);
+    const int stripe = (idx >> 5) & (kBoundStripes - 1);
+    includeCells<kBoundStripes>(hybrid_counts + kReadbackInts + stripe, grid_size, cell, cell);
+#endif
 
     if (x > 0)
         totaln += begin - __ldg(&micro_cell_offsets[idi - 64]);
@@ -1079,9 +1256,7 @@ void knArrangeSmsTasks(
     const int *__restrict__ cell_offsets,
     const int *__restrict__ cell_particle_counts,
     BlockTask *__restrict__ block_tasks,
-    int *__restrict__ total_task_count,
-    int *__restrict__ total_tra_count,
-    int *__restrict__ total_sms_cells,
+    int *__restrict__ hybrid_counts,
     int *__restrict__ tra_indices,
     int *__restrict__ active_sms_cells,
     const int *__restrict__ cell_task_counts,
@@ -1091,6 +1266,28 @@ void knArrangeSmsTasks(
 {
     const int cell_id = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x)
                       + static_cast<int>(threadIdx.x);
+    int *total_tra_count = hybrid_counts;
+    int *total_task_count = hybrid_counts + 1;
+    int *total_sms_cells = hybrid_counts + 2;
+#if GSPH_ADAPTIVE_GRID && !HYBRID_DEVICE_GRID_SIZING
+    if (cell_id < kBoundStripes)
+    {
+        const int *partials = hybrid_counts + kReadbackInts + cell_id;
+        #pragma unroll
+        for (int i = 0; i < 6; ++i)
+        {
+            int v = partials[i * kBoundStripes];
+#if __CUDA_ARCH__ >= 800
+            v = __reduce_max_sync(kFullWarpMask, v);
+#else
+            #pragma unroll
+            for (int step = 16; step; step >>= 1)
+                v = max(v, __shfl_down_sync(kFullWarpMask, v, step));
+#endif
+            if (!cell_id) hybrid_counts[3 + i] = v;
+        }
+    }
+#endif
     const int particle_count =
         (cell_id < cell_count) ? __ldg(&cell_particle_counts[cell_id]) : 0;
 
@@ -1524,13 +1721,13 @@ void Arrangement::arrangeSmsTasks(
 
     knArrangeSmsTasks<<<block_count, thread_count>>>(
         micro_cell_offsets, cell_offsets, cell_particle_counts, tasks,
-        d_num_cta_, d_middle_value_, d_num_sms_cells_, d_index_,
+        d_hybrid_counts_, d_index_,
         d_active_sms_cells_, cell_task_counts, cell_task_offsets,
         numc_, grid_size_);
 
 #if !HYBRID_DEVICE_GRID_SIZING
     CUDA_SAFE_CALL(cudaMemcpyAsync(
-        h_hybrid_counts_pinned_, d_hybrid_counts_, 2 * sizeof(int),
+        h_hybrid_counts_pinned_, d_hybrid_counts_, kReadbackInts * sizeof(int),
         cudaMemcpyDeviceToHost, 0));
     CUDA_SAFE_CALL(cudaEventRecord(counts_ready_event_, 0));
 #endif
@@ -1539,10 +1736,7 @@ void Arrangement::arrangeSmsTasks(
     // Enqueue judgeTask and Hilbert index generation before synchronizing on
     // counts_ready_event_, so the GPU executes both in parallel with PCIe D2H
     // and host thread wakeup instead of stalling the stream.
-    const int task_bound =
-        ceil_int(static_cast<int>(nump_), kSmsTaskParticles)
-        + static_cast<int>(numc_);
-    const int pair_bound = ceil_int(task_bound, kSmsTasksPerBlock);
+    const int pair_bound = ceil_int(smsTaskUpperBound(), kSmsTasksPerBlock);
     judgeTask<<<ceil_int(pair_bound, thread_count), thread_count>>>(
         tasks, d_num_cta_);
 #else
@@ -1849,16 +2043,20 @@ __global__ void CountingSort_Cell_SumM(
     int *__restrict__ cell_numbers,
     int iSize,
     const float4 *__restrict__ position,
-    float inv_cell_size,
-    ushort3 grid_size)
+    float inv_cell_size, SearchGrid search, int *hybrid_counts)
 {
     const int x_id =
         static_cast<int>(blockDim.x) * static_cast<int>(blockIdx.x)
         + static_cast<int>(threadIdx.x);
+#if GSPH_ADAPTIVE_GRID && !HYBRID_DEVICE_GRID_SIZING
+    // The first CTA exists even for one particle. Only the subsequent
+    // coarse-cell kernel consumes these slots.
+    if (x_id < kBoundSlots) hybrid_counts[kReadbackInts + x_id] = 0;
+#endif
     if (x_id >= iSize) return;
 
-    const int hid = ParticlePos2CellIdxM(
-        __ldg(&position[x_id]), grid_size, inv_cell_size);
+    const int hid = microCellIndex(
+        search.microCell(__ldg(&position[x_id]), inv_cell_size), search.size);
     const unsigned int active_mask = __activemask();
     const unsigned int peer_mask = __match_any_sync(active_mask, hid);
     const int leader = __ffs(peer_mask) - 1;
@@ -1894,7 +2092,20 @@ __global__ void calculate_cell_info(int *cell_Numx, int *cell_Offset, int *cell_
 
 void Arrangement::sortParticlesMicroGrid()
 {
+    // Standalone sorts have no task readback to validate a cached window.
+    origin_ = {};
+    grid_size_ = world_grid_size_;
+    numc_ = checkedCellCount(grid_size_);
+    sortCurrentGrid();
+}
+
+void Arrangement::sortCurrentGrid()
+{
+    reserveCells(numc_);
     constexpr int num_thread = 256;
+#if GSPH_ADAPTIVE_GRID
+    static_assert(num_thread >= kBoundSlots);
+#endif
     const int num_block = ceil_int(static_cast<int>(nump_), num_thread);
     const int numCN = static_cast<int>(numc_) << 6;
 
@@ -1903,7 +2114,7 @@ void Arrangement::sortParticlesMicroGrid()
     CountingSort_Cell_SumM<<<num_block, num_thread>>>(
         d_sort_pairs_, d_cell_offset_M, static_cast<int>(nump_),
         buff_list_.get_buff_list().position_d,
-        inv_cell_size_, grid_size_);
+        inv_cell_size_, searchGrid(), d_hybrid_counts_);
 
     CUDA_SAFE_CALL(cub::DeviceScan::ExclusiveSum(
         d_cub_temp_, cub_temp_bytes_,
@@ -2009,15 +2220,40 @@ int Arrangement::arrangeHybridMode9(){
 }
 void Arrangement::arrangeHybridFrame()
 {
-    if (nump_ == 0 || numc_ == 0)
+    if (nump_ == 0)
     {
         middle_value_ = 0;
         h_num_cta_ = 0;
         return;
     }
 
-    sortParticlesMicroGrid();
+#if GSPH_ADAPTIVE_GRID
+    // Normally use the last frame's measured extent. Device-sized launches
+    // have no task-count readback, so they measure the current input directly.
+    const bool measured = !next_grid_.size.x || HYBRID_DEVICE_GRID_SIZING;
+    if (measured) measureGrid();
+    selectGrid(next_grid_);
+#endif
+    buildHybridGrid();
+#if GSPH_ADAPTIVE_GRID && !HYBRID_DEVICE_GRID_SIZING
+    if (!measured && touchesInteriorEdge())
+    {
+        // Scatter preserved the input in the alternate buffer. Undo its
+        // swap and redo the sort from exact current bounds before physics.
+        // All reads of the discarded result are on the same stream.
+        buff_list_.swapObj(buff_temp_);
+        ++grid_retries_;
+        measureGrid();
+        selectGrid(next_grid_);
+        buildHybridGrid();
+    }
+    next_grid_ = occupiedWindow();
+#endif
+}
 
+void Arrangement::buildHybridGrid()
+{
+    sortCurrentGrid();
     constexpr int kCoarseThreads = 256;
     knBuildCoarseCellsAndBlockReqs<<<
         ceil_int(static_cast<int>(numc_), kCoarseThreads), kCoarseThreads>>>(
@@ -2116,6 +2352,11 @@ int* Arrangement::getDevCellEndIdx()
     return d_end_index_;
 }
 
+int Arrangement::smsTaskUpperBound() const
+{
+    return static_cast<int>(taskBound(nump_, numc_));
+}
+
 int Arrangement::getSmsTaskCount() const
 {
     return h_num_cta_;
@@ -2174,6 +2415,9 @@ const BlockTask *Arrangement::getSmsTasks() const
 
 void Arrangement::resetNumParticle(unsigned int nump)
 {
+#if GSPH_ADAPTIVE_GRID
+    next_grid_ = {};
+#endif
     nump_ = nump;
     if (nump_ <= nump_capacity_) return;
 
@@ -2190,7 +2434,7 @@ void Arrangement::resetNumParticle(unsigned int nump)
             CUDA_SAFE_CALL(cudaMalloc(buffer, nump_capacity_ * sizeof(int)));
         }
     }
-    allocateCubTempStorage();
+    if (cell_capacity_) allocateCubTempStorage();
 }
 
 void Arrangement::calculateHash()

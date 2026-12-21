@@ -1,6 +1,12 @@
 #ifndef GSPH_COMPILE_CONFIG_H_
 #define GSPH_COMPILE_CONFIG_H_
 
+// Only the main solver opts in. Comparison targets retain their original
+// indexing, including standalone sort and frozen control paths.
+#ifndef GSPH_ADAPTIVE_GRID
+#define GSPH_ADAPTIVE_GRID 0
+#endif
+
 #ifndef GSPH_HEADLESS
 #define GSPH_HEADLESS 0
 #endif

@@ -785,6 +785,7 @@ void knComputeOtherForceHybrid128n(ParticleIdxRange range, ParticleBufferList bu
 template <bool kSmsOnly>
 __global__ __launch_bounds__(kForceBlockThreads, 1024 / kForceBlockThreads)
 void computeForceHybridKernel(
+    SearchGrid search,
     int *__restrict__ micro_cell_offsets, ParticleIdxRange tra_range,
     ParticleBufferList buffers, int *__restrict__ compact_indices,
     int *__restrict__ cell_offsets,
@@ -826,9 +827,7 @@ void computeForceHybridKernel(
             self_data.grad_color = make_float3(0.0f, 0.0f, 0.0f);
             self_data.lplc_color = 0.0f;
 
-            const ushort3 micro_cell = ParticlePos2CellPosM(
-                self_data.pos, kDevSysPara.inv_cell_size,
-                kDevSysPara.grid_size);
+            const ushort3 micro_cell = search.microCell(self_data.pos, kDevSysPara.inv_cell_size);
             const ushort3 coarse_cell = calCI(micro_cell);
             float3 pressure_sum = make_float3(0.0f, 0.0f, 0.0f);
             float3 viscosity_sum = make_float3(0.0f, 0.0f, 0.0f);
@@ -838,7 +837,7 @@ void computeForceHybridKernel(
             const float inv_cell_size = kDevSysPara.inv_cell_size;
             const float eps_r2 = kDevSysPara.kernel_2 * 1.0001f + 1e-12f;
             const float eps_d = cell_size * 1e-4f;
-            const ushort3 grid_size = kDevSysPara.grid_size;
+            const ushort3 grid_size = search.size;
             #pragma unroll 1
             for (int dz = -1; dz <= 1; ++dz)
             {
@@ -852,7 +851,7 @@ void computeForceHybridKernel(
                     const ParticleIdxRange neighbor_range =
                         findTraNeighborParticleRangeSpherical(
                             micro_cell_offsets, self_data.pos, coarse_cell,
-                            ny, nz, grid_size, cell_size, inv_cell_size,
+                            ny, nz, search, cell_size, inv_cell_size,
                             eps_r2, eps_d);
                     knComputeCellForceTRA9(
                         &pressure_sum, &viscosity_sum, buffers, &self_data,
@@ -870,7 +869,7 @@ void computeForceHybridKernel(
                         micro_cell_offsets, cell_offsets,
                         cell_particle_counts, coarse_cell,
                         local_micro_x, neighbor_row % 3 - 1,
-                        neighbor_row / 3 - 1, kDevSysPara.grid_size);
+                        neighbor_row / 3 - 1, search.size);
                 knComputeCellForceTRA9(
                     &pressure_sum, &viscosity_sum, buffers, &self_data,
                     neighbor_range.begin,
@@ -965,7 +964,7 @@ void computeForceHybridKernel(
             SmsWarpSharedNeighborStream stream;
             stream.initialize(
                 bmin, bmax, my_rows, micro_cell_offsets, cell_pos,
-                kDevSysPara.grid_size, kDevSysPara.cell_size,
+                search, kDevSysPara.cell_size,
                 kDevSysPara.inv_cell_size, kernel_h2);
 
             int staged = 0;
@@ -1123,7 +1122,7 @@ void computeForceHybridKernel(
                     (paired_bounds >> 8) & 3,
                     (paired_bounds >> 10) & 3,
                     micro_cell_offsets,
-                    cell_pos, kDevSysPara.grid_size,
+                    cell_pos, search.size,
                     shared_iterator_state);
                 while (true)
                 {
@@ -1172,7 +1171,7 @@ void computeForceHybridKernel(
                     neighbor_iterator.initialize(
                         task.xxi, task.xxx, task.yyi, task.yyy,
                         task.zzi, task.zzz, micro_cell_offsets,
-                        cell_pos, kDevSysPara.grid_size,
+                        cell_pos, search.size,
                         iterator_cell, iterator_offset,
                         iterator_segment);
                     while (true)
@@ -1219,7 +1218,7 @@ void computeForceHybridKernel(
             : task.paired_bounds;
         __shared__ SimForSharedData128 shared_data;
         shared_data.initialize(iteration_bounds, is_same != 0, micro_cell_offsets,
-                               cell_pos, kDevSysPara.grid_size);
+                               cell_pos, search.size);
         SimForSharedData128::Cursor cursor;
         while (true)
         {
@@ -1274,7 +1273,7 @@ void computeForceHybridKernel(
 }
 
 void launchForceHybridKernel(
-    int block_count, bool sms_only, int *micro_cell_offsets,
+    SearchGrid search, int block_count, bool sms_only, int *micro_cell_offsets,
     ParticleIdxRange tra_range, ParticleBufferList buffers,
     int *compact_indices, int *cell_offsets, int *cell_particle_counts,
     const BlockTask *block_tasks, const int *device_sms_task_count,
@@ -1287,7 +1286,7 @@ void launchForceHybridKernel(
     if (sms_only)
     {
         computeForceHybridKernel<true><<<block_count, kForceBlockThreads>>>(
-            micro_cell_offsets, tra_range, buffers, compact_indices,
+            search, micro_cell_offsets, tra_range, buffers, compact_indices,
             cell_offsets, cell_particle_counts, block_tasks,
             device_sms_task_count, device_middle, sms_self_indices
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE
@@ -1298,7 +1297,7 @@ void launchForceHybridKernel(
     else
     {
         computeForceHybridKernel<false><<<block_count, kForceBlockThreads>>>(
-            micro_cell_offsets, tra_range, buffers, compact_indices,
+            search, micro_cell_offsets, tra_range, buffers, compact_indices,
             cell_offsets, cell_particle_counts, block_tasks,
             device_sms_task_count, device_middle, sms_self_indices
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE

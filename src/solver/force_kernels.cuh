@@ -59,7 +59,7 @@ void knComputeOtherForceHybrid128(ParticleIdxRange range, ParticleBufferList buf
 __global__ //__launch_bounds__(128, kDefulatMinBlocksSMS)
 void knComputeOtherForceHybrid128n(ParticleIdxRange range, ParticleBufferList buff_list_n, int *cindex, int *cell_offset, int *cell_num, BlockTask *block_task, int bt_offset);
 void launchForceHybridKernel(
-    int block_count, bool sms_only, int *micro_cell_offsets,
+    SearchGrid search, int block_count, bool sms_only, int *micro_cell_offsets,
     ParticleIdxRange tra_range, ParticleBufferList buffers,
     int *compact_indices, int *cell_offsets, int *cell_particle_counts,
     const BlockTask *block_tasks, const int *device_sms_task_count,

@@ -31,6 +31,22 @@ typedef unsigned int uint;
 
 namespace sph
 {
+#if GSPH_COMPARE_CSR
+class CsrSystem;
+using ComparisonSystem = CsrSystem;
+#elif GSPH_HIPRT_OPTIX
+class HiprtOptixSystem;
+using ComparisonSystem = HiprtOptixSystem;
+#elif GSPH_GRANIT
+class GranitSystem;
+using ComparisonSystem = GranitSystem;
+#elif GSPH_DXR
+class DxrSystem;
+using ComparisonSystem = DxrSystem;
+#elif GSPH_RTNN
+class RtnnSystem;
+using ComparisonSystem = RtnnSystem;
+#endif
 
 const int kDefaultNumParticles = 65536;
 extern const char *kDefaultSceneFileName;
@@ -77,6 +93,9 @@ public:
     int loop = 0;
 
 private:
+#if GSPH_COMPARE_RANGE
+    void runRangeBenchmark(int frames);
+#endif
     void initializeScene(const std::string &file_name, const Scene &scene);
     void initializeScene2(const std::string &file_name);
     void resetBuffer(uint nump);
@@ -103,6 +122,9 @@ private:
 
     SystemParameter sys_para_{};
     std::unique_ptr<Arrangement> arrangement_;
+#if GSPH_RTNN || GSPH_DXR || GSPH_GRANIT || GSPH_HIPRT_OPTIX || GSPH_COMPARE_CSR
+    std::unique_ptr<ComparisonSystem> comparison_;
+#endif
 #if !GSPH_HEADLESS
     HighResolutionTimerForWin frame_timer_;
 #endif

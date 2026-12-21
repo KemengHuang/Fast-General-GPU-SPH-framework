@@ -61,6 +61,11 @@ target_compile_definitions(gsph PRIVATE
     GSPH_PROJECT_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
+option(GSPH_ADAPTIVE_GRID "Limit the hybrid search grid to the particle bounds" ON)
+if(GSPH_ADAPTIVE_GRID)
+    target_compile_definitions(gsph PRIVATE GSPH_ADAPTIVE_GRID=1)
+endif()
+
 option(HYBRID_DEVICE_GRID_SIZING
     "Use conservative grids without the per-frame host count readback" OFF)
 if(HYBRID_DEVICE_GRID_SIZING)
@@ -204,4 +209,13 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/hybrid_regression.py" "$<TARGET_FILE:gsph>")
         set_tests_properties(hybrid_regression PROPERTIES LABELS "cuda" TIMEOUT 180)
     endif()
+endif()
+
+option(GSPH_BUILD_RTNN "Build a second, headless SPH executable with RTNN radius search" OFF)
+option(GSPH_BUILD_CUNSEARCH "cuNSearch FP32 device-neighbor backend" OFF)
+option(GSPH_BUILD_TREENS_CUDA "Experimental CUDA adaptive octree backend" OFF)
+option(GSPH_BUILD_GRID_CSR "Hybrid grid with explicit CSR neighbors" OFF)
+option(GSPH_BUILD_PERIDYNO "PeriDyno uniform grid SPH comparison" OFF)
+if(GSPH_BUILD_RTNN OR GSPH_BUILD_CUNSEARCH OR GSPH_BUILD_TREENS_CUDA OR GSPH_BUILD_GRID_CSR OR GSPH_BUILD_PERIDYNO)
+    add_subdirectory(comparison/rtnn)
 endif()

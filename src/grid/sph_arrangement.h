@@ -10,6 +10,7 @@
 #define _SPH_ARRANGEMENT_H
 
 #include "particle/particle_buffer.h"
+#include "core/search_grid.h"
 
 namespace sph
 {
@@ -43,7 +44,13 @@ public:
 
     // Live per-frame arrangement path.
     void arrangeHybridFrame();
+    SearchGrid searchGrid() const { return {origin_, grid_size_}; }
+    unsigned gridCapacity() const { return cell_capacity_; }
+    unsigned gridRetries() const { return grid_retries_; }
+    // Sort and swap the particle buffers without constructing solver tasks.
+    void sortParticlesMicroGrid();
     int getSmsTaskCount() const;
+    int smsTaskUpperBound() const;
     SmsTaskPairStats getSmsTaskPairStats() const;
     const BlockTask *getSmsTasks() const;
     SameCellForceAccum *getSameCellForceAccum() const {
@@ -101,7 +108,6 @@ private:
 
     void CSInsertParticles();
     void CSCountingSortFull();
-    void sortParticlesMicroGrid();
     void arrangeSmsTasks(
         const int *micro_cell_offsets, const int *cell_offsets,
         const int *cell_particle_counts, BlockTask *tasks,
@@ -109,6 +115,15 @@ private:
     void arrangeBlockTasksFixed(BlockTask* d_task_array, int* d_cta_reqs,
                                 int* d_task_array_offset, int cta_size);
     void arrangeBlockTasksFloat();
+    void reserveCells(unsigned count);
+    void buildHybridGrid();
+    void sortCurrentGrid();
+#if GSPH_ADAPTIVE_GRID
+    void measureGrid();
+    void selectGrid(SearchGrid grid);
+    SearchGrid occupiedWindow() const;
+    bool touchesInteriorEdge() const;
+#endif
     void allocateCubTempStorage();
     void allocateParticleStorage();
     void freeParticleStorage();
@@ -122,17 +137,24 @@ private:
     unsigned int nump_capacity_ = 0U;
     unsigned int numc_ = 0U;        // #cells
     float inv_cell_size_ = 0.0f;
+    const ushort3 world_grid_size_;
     ushort3 grid_size_{};
+    ushort3 origin_{};
+    unsigned cell_capacity_ = 0;
+    unsigned grid_retries_ = 0;
+#if GSPH_ADAPTIVE_GRID
+    SearchGrid next_grid_{};
+#endif
     int middle_value_ = 0;
     int* h_middle_value_pinned_ = nullptr; // [1] pinned host buffer for async D2H of middle_value_
-    int* h_hybrid_counts_pinned_ = nullptr; // [2] contiguous middle/task-count readback
+    int* h_hybrid_counts_pinned_ = nullptr; // launch counts and optional occupied-cell bounds
 
     int  h_num_cta_ = 0;
     int* h_num_cta_pinned_ = nullptr;      // [1] pinned host buffer for async D2H of d_num_cta_
 
     int* d_num_cta_ = nullptr;
     int* d_num_sms_cells_ = nullptr;
-    int* d_hybrid_counts_ = nullptr; // [3]: middle value, SMS task count, active SMS cell count
+    int* d_hybrid_counts_ = nullptr; // TRA, tasks, SMS cells, optional bounds and scratch
     cudaEvent_t counts_ready_event_ = nullptr;
     int* d_cell_offset_ = nullptr;   // [numc + 1] offset in memory of particles in each cell
     int* d_cell_nump_ = nullptr;     // [numc] number of particles in each cell
@@ -156,7 +178,7 @@ private:
     int *cell_num_ = nullptr;
     int *cell_num_two = nullptr;     // lazy legacy buffer
     int *cell_type = nullptr;        // lazy legacy buffer
-    int* d_cell_offset_M = nullptr;
+    int* d_cell_offset_M = nullptr; // owns micro offsets and the coarse arrays
 
     int* d_task_array_offset_32_ = nullptr; // [numc] result of prescan
     int *d_block_reqs_ = nullptr;           // [numc] for SMS Mode

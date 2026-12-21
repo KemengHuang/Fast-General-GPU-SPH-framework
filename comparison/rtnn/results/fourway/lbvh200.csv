@@ -1,0 +1,3 @@
+workload,round,backend,iterations,measured,particles,ms,final_directed_neighbors,final_retraced_queries,sum_x,sum_y,sum_z,sum_inverse_density,weighted_position,warmup_arrange_ms,warmup_density_ms,warmup_force_ms,warmup_total_ms,candidate_edges,builds,refits,reused_frames
+sph,1,grid,200,195,3944312,15.2598,,,2663839.516573265,582584.1978220679,2674619.739487704,1551.9718443553575,11857496443.606144,0.785997,3.96399,9.5042,14.6261,,,,
+sph,1,granit_lbvh_skin,200,195,3944312,3762.94,4721470844,,2669706.4878539853,585257.4135087319,2667778.9582859613,1572.801543255424,11838717564.158236,2140.55,20.7752,42.4836,2204.11,5186036430,20,179,1

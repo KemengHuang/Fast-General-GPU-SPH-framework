@@ -81,16 +81,15 @@ audit, `arrangeHybridFrame()` overhaul, and reference parity pass (`c6c0afb`).
 
 ## Performance ideas (evaluated, deferred)
 
-- **Active micro-cell windowing**: the 40.3 MB `cudaMemsetAsync` + 10.08M-int in-place CUB
-  `ExclusiveSum` in `sortParticlesMicroGrid()` already runs in `<0.25 ms` on RTX 5090; restricting
-  it to the occupied bounding box could shave a fraction of `arrangeHybridFrame()` (`~0.66 ms`
-  total) at added min/max reduction complexity.
+- **Active micro-cell windowing** is now enabled by default. It reduces scans in large,
+  partly empty domains. Widely separated clusters still span one bounding box.
+  See [the adaptive grid comparison](../comparison/rtnn/ADAPTIVE_GRID.md).
 - **`float3` → `float4`** for `velocity`/`acceleration`/`final_position` would align 12-byte
   vectors to 16-byte loads/stores at `+4 B/particle` in `integration_kernels.cu` and scatter, with
   modest whole-frame impact because integration + scatter together are `<5%` of frame time.
 - **Device-side grid sizing via fixed grid-stride loops**: `HYBRID_DEVICE_GRID_SIZING 1` currently
   over-provisions grids (~2% slower due to null-block scheduling), whereas `0` overlaps the single
-  8-byte pinned `cudaMemcpyAsync` with `judgeTask` and `knBuildHilbertSmsIndices`.
+  pinned counts and bounds copy with `judgeTask` and `knBuildHilbertSmsIndices`.
 
 ## Cleanup debt (deliberately retained for historical archive)
 

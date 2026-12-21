@@ -26,7 +26,7 @@ void knComputeDensityTRA(ParticleBufferList buff_list, int *cell_offset, int *ce
 __global__
 void knComputeMixDensityTRA(ParticleBufferList buff_list, int *cell_offset, int *cell_num, ParticleIdxRange range);
 void launchDensityHybridKernel(
-    int block_count, bool sms_only, int *micro_cell_offsets,
+    SearchGrid search, int block_count, bool sms_only, int *micro_cell_offsets,
     ParticleIdxRange tra_range, ParticleBufferList buffers,
     int *compact_indices, int *cell_offsets, int *cell_particle_counts,
     const BlockTask *block_tasks, const int *device_sms_task_count,

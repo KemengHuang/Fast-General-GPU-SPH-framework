@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include "core/cuda_math.cuh"
+#include "core/search_grid.h"
 #include "particle/particle_buffer.h"
 #include "core/sph_utils.cuh"
 #include "core/sph_parameter.h"
@@ -116,11 +117,13 @@ __device__ __forceinline__ ParticleIdxRange findTraNeighborParticleRange(
 __device__ __forceinline__ ParticleIdxRange findTraNeighborParticleRangeSpherical(
     const int *__restrict__ micro_cell_offsets,
     const float4& self_pos, const ushort3& coarse_cell,
-    int ny, int nz, const ushort3& grid_size,
+    int ny, int nz, const SearchGrid& search,
     float cell_size, float inv_cell_size, float eps_r2, float eps_d)
 {
-    const float oy = static_cast<float>(ny) * cell_size;
-    const float oz = static_cast<float>(nz) * cell_size;
+    // Keep indices local and reconstruct world coordinates before FP32 scaling.
+    const ushort3 grid_size = search.size;
+    const float oy = static_cast<float>(ny + search.origin.y) * cell_size;
+    const float oz = static_cast<float>(nz + search.origin.z) * cell_size;
     const float dy_row = fmaxf(
         0.0f, fmaxf(oy - self_pos.y, self_pos.y - (oy + cell_size)));
     const float dz_row = fmaxf(
@@ -131,7 +134,7 @@ __device__ __forceinline__ ParticleIdxRange findTraNeighborParticleRangeSpherica
 
     const float max_dx = sqrtf(rem_yz) + eps_d;
     const float inv_ms = 4.0f * inv_cell_size;
-    const float x0 = (static_cast<float>(coarse_cell.x) - 1.0f) * cell_size;
+    const float x0 = (static_cast<float>(coarse_cell.x + search.origin.x) - 1.0f) * cell_size;
 
     const int gx_dom_min = (coarse_cell.x > 0) ? 0 : 4;
     const int gx_dom_max = (coarse_cell.x + 1 < grid_size.x) ? 11 : 7;
@@ -492,7 +495,7 @@ struct SmsWarpSharedNeighborStream
         const float3& bmin, const float3& bmax,
         SmsSharedRowDesc *warp_rows,
         const int *__restrict__ micro_cell_offsets,
-        const ushort3& cell_pos, const ushort3& grid_size,
+        const ushort3& cell_pos, const SearchGrid& search,
         float cell_size, float inv_cell_size, float kernel_2)
     {
         cur_seg_ptr = 0;
@@ -503,6 +506,7 @@ struct SmsWarpSharedNeighborStream
         const int warp_lane = threadIdx.x & (kSmsTaskParticles - 1);
         if (warp_lane < 9)
         {
+            const ushort3 grid_size = search.size;
             int out_begin_or_micro = 0;
             int out_packed_or_neg_cand = 0;
 
@@ -515,8 +519,9 @@ struct SmsWarpSharedNeighborStream
             if (ny >= 0 && ny < static_cast<int>(grid_size.y) &&
                 nz >= 0 && nz < static_cast<int>(grid_size.z))
             {
-                const float oy = static_cast<float>(ny) * cell_size;
-                const float oz = static_cast<float>(nz) * cell_size;
+                // Particle bounds remain in world space even when the search grid moves.
+                const float oy = static_cast<float>(ny + search.origin.y) * cell_size;
+                const float oz = static_cast<float>(nz + search.origin.z) * cell_size;
                 const float dy_row = fmaxf(
                     0.0f, fmaxf(oy - bmax.y, bmin.y - (oy + cell_size)));
                 const float dz_row = fmaxf(
@@ -534,7 +539,7 @@ struct SmsWarpSharedNeighborStream
                     const float max_dy =
                         sqrtf(fmaxf(0.0f, eps_r2 - dz_row * dz_row)) + eps_d;
                     const float inv_ms = 4.0f * inv_cell_size;
-                    const float ox = static_cast<float>(cell_pos.x) * cell_size;
+                    const float ox = static_cast<float>(cell_pos.x + search.origin.x) * cell_size;
                     const float x0 = ox - cell_size;
 
                     const int gx_dom_min = (cell_pos.x > 0) ? 0 : 4;
@@ -706,7 +711,7 @@ struct SmsWarpSharedNeighborStream
 
     // Keep candidate order stable. Fetch the second float4 only for surviving
     // force candidates. At most 31 entries can carry over after a flush.
-    template<int BatchSize, bool WithVelocity>
+    template<int BatchSize, bool WithVelocity, bool WithIndex = false>
     __device__ __forceinline__ bool stageBatch(
         const SmsSharedRowDesc *rows, const int *offsets, int lane,
         const ParticleBufferList &buffers, const float3 &bmin, const float3 &bmax,
@@ -733,6 +738,8 @@ struct SmsWarpSharedNeighborStream
             unsigned int lower_lanes;
             asm("mov.u32 %0, %%lanemask_lt;" : "=r"(lower_lanes));
             const int dst = staged + __popc(mask & lower_lanes);
+            // The radius-only benchmark needs neighbor IDs in place of density.
+            if constexpr (WithIndex) pos.w = __int_as_float(index);
             tile[dst] = pos;
             if constexpr (WithVelocity)
                 tile[BatchSize + kSmsTaskParticles - 1 + dst] =

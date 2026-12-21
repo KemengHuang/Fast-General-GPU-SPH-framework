@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.21)
+project(TreeNSearchOracle LANGUAGES CXX)
+
+set(TREENSEARCH_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../build/references/TreeNSearch"
+    CACHE PATH "Upstream InteractiveComputerGraphics/TreeNSearch checkout")
+if(NOT EXISTS "${TREENSEARCH_ROOT}/TreeNSearch/source/TreeNSearch.cpp")
+    message(FATAL_ERROR "Set TREENSEARCH_ROOT to an upstream TreeNSearch checkout.")
+endif()
+
+find_package(OpenMP REQUIRED COMPONENTS CXX)
+add_subdirectory("${TREENSEARCH_ROOT}/TreeNSearch" upstream EXCLUDE_FROM_ALL)
+add_executable(tree_oracle main.cpp)
+target_link_libraries(tree_oracle PRIVATE TreeNSearch)
+foreach(target TreeNSearch tree_oracle)
+    target_compile_features(${target} PRIVATE cxx_std_17)
+    target_link_libraries(${target} PRIVATE OpenMP::OpenMP_CXX)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /arch:AVX2 /fp:precise /utf-8)
+    else()
+        target_compile_options(${target} PRIVATE -mavx2 -ffp-contract=off)
+    endif()
+endforeach()

@@ -10,6 +10,7 @@
 #define _SOLVER_KERNEL_DISPATCH_CUH_
 
 #include <cuda_runtime.h>
+#include "core/search_grid.h"
 #include "core/sph_parameter.h"
 #include "particle/particle_buffer.h"
 
@@ -67,14 +68,14 @@ void computeDensitySMS(ParticleBufferList buff_list, int *cell_offset, int *cell
 void computeDensitySMS64(ParticleBufferList buff_list, int *cell_offset, int *cell_num, BlockTask *block_task, int num_block);
 
 void computeDensityHybrid(
-    int *micro_cell_offsets, ParticleIdxRange tra_range,
+    SearchGrid search, int *micro_cell_offsets, ParticleIdxRange tra_range,
     ParticleBufferList buffers, int *compact_indices, int *cell_offsets,
     int *cell_particle_counts, const BlockTask *block_tasks, int sms_task_count,
     const int *device_sms_task_count, const int *device_middle,
     int sms_task_upper_bound, const int *sms_self_indices = nullptr);
 
 void computeForceHybrid(
-    int *micro_cell_offsets, ParticleIdxRange tra_range,
+    SearchGrid search, int *micro_cell_offsets, ParticleIdxRange tra_range,
     ParticleBufferList buffers, int *compact_indices, int *cell_offsets,
     int *cell_particle_counts, const BlockTask *block_tasks, int sms_task_count,
     const int *device_sms_task_count, const int *device_middle,

@@ -14,7 +14,7 @@ RTX 5090 (`sm_120`).
 
 | Stage | What runs |
 |---|---|
-| Arrange | `Arrangement::arrangeHybridFrame()` (`src/grid/sph_arrangement.cu`): `__match_any_sync` warp-aggregated micro-cell histogram + packed `uint2` sort pairs → in-place `cub::DeviceScan::ExclusiveSum` on `d_cell_offset_M` → `.cs`-streamed physical particle scatter (`CountingSort_Result_M`) → fused coarse-cell info & 6-neighbor task estimation (`knBuildCoarseCellsAndBlockReqs`) → CUB task-offset scan → fused single-pass TRA compaction, active SMS cell compaction, and binary-searched `BlockTask` generation (`knArrangeSmsTasks`) → 8-byte `cudaMemcpyAsync` + `counts_ready_event_` overlapped with `judgeTask` and `4x4x4` 3D Hilbert `self` index building (`knBuildHilbertSmsIndices`) |
+| Arrange | `Arrangement::arrangeHybridFrame()` (`src/grid/sph_arrangement.cu`): `__match_any_sync` warp-aggregated micro-cell histogram + packed `uint2` sort pairs → in-place `cub::DeviceScan::ExclusiveSum` on `d_cell_offset_M` → `.cs`-streamed physical particle scatter (`CountingSort_Result_M`) → fused coarse-cell info & 6-neighbor task estimation (`knBuildCoarseCellsAndBlockReqs`) → CUB task-offset scan → fused single-pass TRA compaction, active SMS cell compaction, and binary-searched `BlockTask` generation (`knArrangeSmsTasks`) → combined counts and bounds `cudaMemcpyAsync` + `counts_ready_event_` overlapped with `judgeTask` and `4x4x4` 3D Hilbert `self` index building (`knBuildHilbertSmsIndices`) |
 | Density | `computeDensityHybridKernel` — one fused launch; TRA gathers sparse particles through `compact_indices`; default register SMS (`GSPH_USE_REGISTER_SMS=ON`) runs lock-free **256-thread (`8`-warp / `8`-task) CTAs** over Hilbert-ordered `sms_self_indices`, streaming tight AABB-culled neighbors through warp-private shared tiles (`SmsWarpSharedNeighborStream`, 95-slot / 64-batch) and writing `1/rho` to `position_d.w` |
 | Force | `computeForceHybridKernel` — same 256-thread (`8`-warp) lock-free CTA layout and Hilbert `sms_self_indices`, streaming surviving `(pos, vel_press)` pairs through 79-slot / 48-batch warp-private shared tiles with `0-ULP` FP32 neighbor accumulation order |
 | Integrate | `knIntegrateVelocityE` — pure-FP32 leapfrog velocity/position update with reference `e8e65e62` wall-impact damping (`1.0f / sqrtf(limit)`); headless builds skip the unused render-space `final_position` transform/write |
@@ -68,8 +68,13 @@ cubes, and `cuda_prescan/` — is **dead at runtime**.
   `max_predicted_density = 1000.0f`.
 
 ### `src/grid/sph_arrangement.cu` — sorting / task generation
-- `arrangeHybridFrame()` runs in `~0.66–0.71 ms` on 3.94M particles (`0.82 ms` on 5.36M particles):
-  - `sortParticlesMicroGrid()` uses `__match_any_sync` warp-aggregated micro-cell atomics, packed
+- `arrangeHybridFrame()` uses a cropped `SearchGrid` by default. The first sort uses the
+  current particle bounds. Ordinary frames use the last occupied range plus two coarse cells
+  of padding and reduce the next bounds in the coarse and task kernels. If a nonempty cell
+  touches an interior edge, the original input buffer is swapped back and the frame rebuilt
+  from current bounds. This prevents a clamped provisional sort from reaching physics.
+  See [the performance and test notes](../comparison/rtnn/ADAPTIVE_GRID.md).
+  - `sortCurrentGrid()` uses `__match_any_sync` warp-aggregated micro-cell atomics, packed
     64-bit `uint2` `d_sort_pairs_`, in-place `cub::DeviceScan::ExclusiveSum` on `d_cell_offset_M`
     (eliminating the 40.3 MB `d_cell_nump_M` buffer), and `.cs` cache-streaming loads/stores in
     `CountingSort_Result_M` (keeping sorted `position_d` L2-resident and dropping 15.8 MB scattered
@@ -77,7 +82,7 @@ cubes, and `cuda_prescan/` — is **dead at runtime**.
     halves of the same `d_sort_pairs_` allocation. Free only the owning pointer.
   - `knBuildCoarseCellsAndBlockReqs` fuses coarse-cell offset/count generation, 6-neighbor task
     estimation, and resetting `d_middle_value_` / `d_num_sms_cells_`, returning early on empty
-    coarse cells (>91% of the grid).
+    coarse cells.
   - `knArrangeSmsTasks` fuses single-pass warp-scanned TRA compaction (replacing the 4-kernel
     `CountingSortCUDA_Two9_M` pass), active SMS cell compaction (`d_active_sms_cells_`), binary
     search on `d_cell_offset_M` for micro-cell bounds, and clamping
@@ -87,7 +92,7 @@ cubes, and `cuda_prescan/` — is **dead at runtime**.
     cleanly partition the cell without overlap or stale density.
   - `judgeTask` (1 thread per pair, preserving historical `isSame` classification and odd-tail
     padding) and grid-stride `knBuildHilbertSmsIndices` (`4x4x4` 3D Hilbert curve `kHilbert64` over
-    `d_active_sms_cells_`) execute while the 8-byte `cudaMemcpyAsync` + `counts_ready_event_` wakes
+    `d_active_sms_cells_`) execute while the combined `cudaMemcpyAsync` + `counts_ready_event_` wakes
     the host.
   - On sm_80+ the Hilbert builder can refine two full, globally aligned tasks in one
     cell with a stable median split. Eight ballots per half locate the pivot on the

@@ -206,7 +206,7 @@ HybridLaunchConfig makeHybridLaunchConfig(int tra_particle_count,
 } // namespace
 
 void computeDensityHybrid(
-    int *micro_cell_offsets, ParticleIdxRange tra_range,
+    SearchGrid search, int *micro_cell_offsets, ParticleIdxRange tra_range,
     ParticleBufferList buffers, int *compact_indices, int *cell_offsets,
     int *cell_particle_counts, const BlockTask *block_tasks, int sms_task_count,
     const int *device_sms_task_count, const int *device_middle,
@@ -218,13 +218,13 @@ void computeDensityHybrid(
     if (config.block_count <= 0) return;
 
     launchDensityHybridKernel(
-        config.block_count, config.sms_only, micro_cell_offsets, tra_range,
+        search, config.block_count, config.sms_only, micro_cell_offsets, tra_range,
         buffers, compact_indices, cell_offsets, cell_particle_counts,
         block_tasks, device_sms_task_count, device_middle, sms_self_indices);
 }
 
 void computeForceHybrid(
-    int *micro_cell_offsets, ParticleIdxRange tra_range,
+    SearchGrid search, int *micro_cell_offsets, ParticleIdxRange tra_range,
     ParticleBufferList buffers, int *compact_indices, int *cell_offsets,
     int *cell_particle_counts, const BlockTask *block_tasks, int sms_task_count,
     const int *device_sms_task_count, const int *device_middle,
@@ -245,7 +245,7 @@ void computeForceHybrid(
     if (config.block_count <= 0) return;
 
     launchForceHybridKernel(
-        config.block_count, config.sms_only, micro_cell_offsets, tra_range,
+        search, config.block_count, config.sms_only, micro_cell_offsets, tra_range,
         buffers, compact_indices, cell_offsets, cell_particle_counts,
         block_tasks, device_sms_task_count, device_middle, sms_self_indices
 #if GSPH_ENABLE_SAME_CELL_PAIR_FORCE

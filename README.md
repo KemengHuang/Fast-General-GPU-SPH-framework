@@ -110,6 +110,7 @@ different combination. Do not add `--allow-unsupported-compiler` to work around 
 | Option | Default | Purpose |
 |---|---:|---|
 | `GSPH_HEADLESS` | `OFF` | Exclude OpenGL, GLUT/GLEW, lodepng, shaders, and render sources |
+| `GSPH_ADAPTIVE_GRID` | `ON` | Crop the hybrid neighbor index to occupied coarse cells. Use `OFF` for the original full-domain grid |
 | `GSPH_USE_REGISTER_SMS` | `ON` | Select the optimized register SMS path; `OFF` builds the shared-memory reference |
 | `GSPH_ENABLE_HISTORICAL_ISSAME` | `ON` | Preserve historical `judgeTask` pairing (`paired_bounds`) and GUI task colors |
 | `GSPH_ENABLE_SMS_LOCAL_MERGE` | `ON` | Allow paired force staging when the experimental force flag is also enabled |
@@ -154,10 +155,53 @@ The default scene (`assets/scene_default.json`) generates ~3.94 million particle
 `--scene <path>` (or `-s <path>`) to load a custom scene JSON without recompiling; scene JSONs
 also accept optional overrides for `kernel`, `time_step`, `rest_density`, `gas_constant`,
 `viscosity`, and `wall_damping`. Use positive finite values for `mass`, `rest_density`,
-`kernel` and `interval`. The loader reports invalid spacing, empty scenes and grids that
-exceed the coordinate or offset range before allocating particle buffers.
+`kernel` and `interval`. The loader checks spacing, particle count and the per-axis
+coordinate range. Each world axis may contain up to 16,384 coarse cells. The search
+window must fit the signed 32-bit micro-cell scan, including its sentinel.
+
+### Adaptive search grid
+
+The solver keeps the wall positions defined by `xx`, `yy` and `zz`. At startup it
+measures the particle bounds on the GPU. Subsequent steps reuse the occupied
+coarse cells from the previous sort, with two extra cells on each side where
+possible. Only this window is cleared, scanned and scheduled. Coordinates on the
+original lattice determine particle order and physical distances.
+
+If a particle reaches a cropped edge, the solver restores the unsorted input,
+measures fresh bounds and builds the grid again before computing density or force.
+Cell buffers grow on demand and retain their capacity. The benchmark reports
+the world dimensions, last search origin and size, capacity in coarse cells, and
+the number of retries. With `HYBRID_DEVICE_GRID_SIZING=ON` there is no scheduling
+readback, so the solver measures the current bounds every frame.
+
+See the [fixed versus adaptive tests](comparison/rtnn/ADAPTIVE_GRID.md) for
+reproduction commands, timings and limits.
 
 ### Headless benchmark
+
+The optional [RTNN comparison](comparison/rtnn/README.md) uses the same default scene
+for full SPH runs, single-step replay and fixed-input radius searches. It requires an
+OptiX-capable GPU and a separate RTNN checkout. The default build skips this comparison.
+For [GPU computation times across all five SPH backends](comparison/rtnn/SPH_BACKENDS.md),
+use the separate kernel timing build and the matched snapshot runner. The standard
+headless benchmark reports elapsed wall time, which includes waits and data movement.
+The [one-million-particle comparison](comparison/rtnn/ONE_MILLION.md) runs the upstream
+GRANIT single-pass pair kernels. Use `--scene assets/scene_1m.json` to run this smaller
+scene with the regular solver. The default scene is unchanged.
+
+The [GPU neighbor-search comparison](comparison/rtnn/cunsearch/README.md) tests cuNSearch,
+an independent CUDA octree prototype and the hybrid grid with full CSR output. Its
+three headless targets use CUDA alone and run without the RTNN checkout. Timings
+separate the cost of generating neighbor lists from the full SPH step.
+
+The [PeriDyno comparison](comparison/rtnn/peridyno/README.md) evaluates the CUDA uniform
+grid on the project scenes and the GL_ParticleFluid sample layout. It includes the
+upstream dynamic neighbor kernels, two list-free experiments and a fixed-input
+test for the cost of empty grid cells. Enable it with `GSPH_BUILD_PERIDYNO=ON`.
+
+The [GPUOpen SPH port](comparison/rtnn/hiprt/README.md) adds an optional OptiX 8 target
+for direct, list-free neighbor accumulation. Enable it with both `GSPH_BUILD_RTNN=ON`
+and `GSPH_BUILD_HIPRT_OPTIX=ON` in a headless build. It leaves the OptiX 7.1 targets intact.
 
 `GSPH_HEADLESS=ON` produces an executable with no OpenGL imports or render code. It runs 200
 frames by default; override the frame count with `--benchmark N` / `--headless N` and the scene
@@ -197,7 +241,7 @@ can vary across runs because of atomic sorting.
   filters candidate micro-cells against its tight warp AABB and streams surviving neighbors
   through warp-private shared tiles (95-slot / 64-batch in density, 79-slot / 48-batch in force)
   for uniform broadcast consumption.
-- **Streamlined `arrangeHybridFrame()` (`~0.66-0.71 ms` on 3.94M particles):** combines
+- **Grid construction** in `arrangeHybridFrame()` combines
   `__match_any_sync` warp-aggregated micro-cell atomics, packed 64-bit `uint2` sort pairs,
   in-place `cub::DeviceScan::ExclusiveSum` on `d_cell_offset_M`, `.cs` cache-streaming hints in
   particle scatter (keeping `position_d` L2-resident and omitting scattered `hash_new` writes),

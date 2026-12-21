@@ -123,11 +123,22 @@ def main(executable):
                 checksum(run(executable, "--headless", "7", "-s", path))
             print(f"{name} passed")
 
+        # Only the active window must fit signed 32-bit micro-cell offsets.
+        # The two distant corners below still force a genuinely oversized scan.
+        huge = {"xx": 100, "yy": 100, "zz": 100}
+        if "Search grid: adaptive " in output:
+            scene, _ = make_scene([DENSE])
+            scene.update(huge)
+            path.write_text(json.dumps(scene), encoding="utf-8")
+            result = run(executable, "--benchmark", "2", "-s", path)
+            if "world=800,800,800" not in result or "Hybrid split: 0 TRA particles, 8 SMS tasks" not in result:
+                raise AssertionError(f"Empty space should not limit the grid\n{result}")
+        corners, _ = make_scene([((32, 32, 32), (1, 1, 1)), ((12736, 12736, 12736), (1, 1, 1))])
         invalid = [
             ({"mass": 0}, "mass must be finite and positive"),
             ({"rest_density": 0}, "rest_density must be finite and positive"),
             ({"xx": 5000}, "grid extent"),
-            ({"xx": 100, "yy": 100, "zz": 100}, "32-bit micro-cell offsets"),
+            ({**huge, "fluid_block": corners["fluid_block"]}, "32-bit micro-cell offsets"),
             ({"interval": 1e-12}, "below float precision"),
             ({"fluid_block": []}, "0 particles"),
         ]
