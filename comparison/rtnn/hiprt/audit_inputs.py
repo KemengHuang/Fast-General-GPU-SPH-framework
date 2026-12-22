@@ -59,33 +59,69 @@ def compare(a, b):
     return stats
 
 
+def ensure_audit_inputs(args, temp_root):
+    amd = args.sample_dir.resolve()
+    if not (amd / "amd.json").is_file() or not (amd / "amd.bin").is_file() or not (amd / "amd.counts").is_file():
+        amd = temp_root / "hip-sample"
+        subprocess.run([sys.executable, "-B", Path(__file__).with_name("make_sample.py"), amd],
+                       check=True, cwd=ROOT)
+    small_bin = args.small_bin.resolve()
+    full_bin = args.default_bin.resolve()
+    if not (full_bin / "gsph_granit_lbvh.exe").is_file() and (small_bin / "gsph_granit_lbvh.exe").is_file():
+        # Fallback if a single 2-pass build directory holds all targets.
+        full_bin = small_bin
+    cases = [("sample", 1, amd / "amd.json", amd / "amd.bin", amd / "amd.counts", small_bin)]
+    specs = [
+        ("million", "scene_1m.json", args.million_snapshots.resolve(), small_bin, [7, 50, 200]),
+        ("default", "scene_default.json", args.default_snapshots.resolve(), full_bin, [200]),
+    ]
+    for kind, scene_name, directory, control_bin, steps in specs:
+        scene = ROOT / "assets" / scene_name
+        key = hashlib.sha256(scene.read_bytes()).hexdigest()
+        for step in steps:
+            snap = directory / f"{key}-after{step-1}.bin"
+            if not snap.is_file():
+                gen_dir = temp_root / f"snapshots-{kind}"
+                gen_dir.mkdir(parents=True, exist_ok=True)
+                snap = gen_dir / snap.name
+                if not snap.is_file():
+                    grid_exe = (args.bin.resolve() / "gsph.exe")
+                    if not grid_exe.is_file():
+                        grid_exe = control_bin / "gsph.exe"
+                    env = dict(os.environ, GSPH_CAPTURE=str(snap), GSPH_RANGE_ONLY="0")
+                    for k in ("GSPH_REPLAY", "GSPH_AUDIT_COUNTS", "GSPH_AUDIT_IDS"):
+                        env.pop(k, None)
+                    subprocess.run([grid_exe, "--scene", scene, "--benchmark", str(step - 1)],
+                                   env=env, stdout=subprocess.DEVNULL, check=True, timeout=600)
+            cases.append((kind, step, scene, snap, None, control_bin))
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT/"build/local-hiprt-clean/Release")
+    parser.add_argument("--small-bin", type=Path, default=ROOT/"build/local-small/Release",
+                        help="Release folder containing gsph_granit_lbvh.exe for 1M/sample inputs.")
+    parser.add_argument("--default-bin", type=Path, default=ROOT/"build/local-kernels/Release",
+                        help="Release folder containing two-pass gsph_granit_lbvh.exe for the 3.94M scene.")
+    parser.add_argument("--sample-dir", type=Path, default=ROOT/"build/hip-sample")
+    parser.add_argument("--million-snapshots", type=Path, default=ROOT/"build/local-small/snapshots")
+    parser.add_argument("--default-snapshots", type=Path, default=ROOT/"build/local-hiprt-clean/default-input")
     parser.add_argument("--modes", choices=HIP_PROFILES, nargs="+",
                         default=["hip_reference", "hip_fused_build", "hip_fused"])
     parser.add_argument("--csv", type=Path, required=True)
     args = parser.parse_args()
     hip = args.bin.resolve() / "gsph_hiprt_optix.exe"
-    amd = ROOT/"build/hip-sample"
-    cases = [("sample", 1, amd/"amd.json", amd/"amd.bin", ROOT/"build/local-small/Release")]
-    for kind, scene, directory, control, steps in [
-            ("million", "scene_1m.json", "local-small/snapshots", "local-small", [7, 50, 200]),
-            ("default", "scene_default.json", "local-hiprt-clean/default-input", "local-kernels", [200])]:
-        scene = ROOT/"assets"/scene
-        key = hashlib.sha256(scene.read_bytes()).hexdigest()
-        for step in steps:
-            cases.append((kind, step, scene, ROOT/"build"/directory/f"{key}-after{step-1}.bin",
-                          ROOT/"build"/control/"Release"))
     args.csv.parent.mkdir(parents=True, exist_ok=True)
-    with args.csv.open("x", encoding="utf8", newline="") as f:
+    with tempfile.TemporaryDirectory() as shared_tmp, args.csv.open("x", encoding="utf8", newline="") as f:
+        cases = ensure_audit_inputs(args, Path(shared_tmp))
         writer = None
-        for kind, step, scene, source, control in cases:
+        for kind, step, scene, source, cpu_counts_path, control in cases:
             with tempfile.TemporaryDirectory() as temp:
                 folder = Path(temp)
                 digest = hashlib.sha256(source.read_bytes()).hexdigest()
                 ref, counts = run(control/"gsph_granit_lbvh.exe", scene, source, folder, "lbvh", True)
-                if kind == "sample" and not np.array_equal(counts, np.fromfile(amd/"amd.counts", "<u4")):
+                if kind == "sample" and not np.array_equal(counts, np.fromfile(cpu_counts_path, "<u4")):
                     raise ValueError("CPU count mismatch")
                 for mode in args.modes:
                     state, hits = run(hip, scene, source, folder, mode, True)

@@ -1,0 +1,52 @@
+{
+    "version": 3,
+    "configurePresets": [
+        {
+            "name": "local-machine",
+            "hidden": true,
+            "environment": {
+                "CUDA_PATH": "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2",
+                "CUDA_PATH_V13_2": "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2",
+                "VCPKG_ROOT": "D:/VCPKG/vcpkg"
+            },
+            "cacheVariables": {
+                "CMAKE_CUDA_ARCHITECTURES": "120"
+            }
+        },
+        {
+            "name": "local-release",
+            "displayName": "Local GUI Release (VS2022)",
+            "inherits": ["local-machine", "vs2022-release"]
+        },
+        {
+            "name": "local-headless",
+            "displayName": "Local headless Release (VS2022)",
+            "inherits": ["local-machine", "vs2022-headless"]
+        },
+        {
+            "name": "local-shared",
+            "displayName": "Local shared-memory Release (VS2022)",
+            "inherits": ["local-machine", "vs2022-shared"]
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "local-release",
+            "configurePreset": "local-release",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "local-headless",
+            "configurePreset": "local-headless",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "local-shared",
+            "configurePreset": "local-shared",
+            "configuration": "Release",
+            "jobs": 8
+        }
+    ]
+}

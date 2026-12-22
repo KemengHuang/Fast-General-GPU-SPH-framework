@@ -68,12 +68,12 @@ AMD 示例由 [make_sample.py](make_sample.py) 复原初始点位，平移至非
 
 ## 复现
 
-先按[原有基准说明](../SPH_BACKENDS.md#复现)准备指定版本的 `reference/rtnn` 和 `build/references/GRANIT`。新后端只依赖 RTNN 工程的宿主框架、Morton 编码助手和单独的 OptiX 8 头文件，GRANIT 供独立的大样本校验使用。HIPRTSDK 的库与二进制不参与 NVIDIA 计时。脚本使用 Python、NumPy，原有审计脚本还需要 SciPy。
+仓库根目录下的 [`reference/`](../../../reference/README.md) 已内置锁定版本的 `reference/rtnn`、`reference/GRANIT`、`reference/optix-dev`（OptiX `v8.0.0`）与 `reference/HIPRTSDK` 教程参考源码，无需再向 `build/` 临时目录克隆外部仓库。新后端只依赖 RTNN 工程的宿主框架、Morton 编码助手和 `reference/optix-dev` 中的 OptiX 8 头文件，`reference/GRANIT` 供独立的大样本校验使用。HIPRTSDK 的库与二进制不参与 NVIDIA 计时。脚本使用 Python、NumPy，原有审计脚本还需要 SciPy。
 
-以下 PowerShell 命令在仓库根目录运行，使用全新的输出目录。已存在的 OptiX 检出可通过 `-DGSPH_OPTIX8_ROOT=...` 指定。其他机器可按[根目录说明](../../../README.md)用 `vs2022-headless` 替换本机预设并显式指定 GPU 架构。
+以下 PowerShell 命令在仓库根目录运行，使用全新的输出目录。已存在的外部 OptiX 检出也可通过 `-DGSPH_OPTIX8_ROOT=...` 覆盖。其他机器可按[根目录说明](../../../README.md)用 `vs2022-compare-hiprt` 或 `vs2022-headless` 替换本机预设并显式指定 GPU 架构。
 
 ```powershell
-git clone --depth 1 --branch v8.0.0 https://github.com/NVIDIA/optix-dev.git build/references/optix-dev
+python -B reference/setup_references.py --verify
 cmake --preset local-headless -B build/local-hiprt-clean -DGSPH_BUILD_RTNN=ON -DGSPH_BUILD_HIPRT_OPTIX=ON -DGSPH_KERNEL_TIMING=ON
 cmake --build build/local-hiprt-clean --config Release -j 6
 ctest --test-dir build/local-hiprt-clean -C Release --output-on-failure --no-tests=error

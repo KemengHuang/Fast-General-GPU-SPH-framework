@@ -48,6 +48,66 @@
             "cacheVariables": {
                 "GSPH_USE_REGISTER_SMS": "OFF"
             }
+        },
+        {
+            "name": "vs2022-compare-rtnn",
+            "displayName": "VS2022 comparison: RTNN SPH & range search",
+            "inherits": "vs2022-headless",
+            "cacheVariables": {
+                "GSPH_BUILD_RTNN": "ON"
+            }
+        },
+        {
+            "name": "vs2022-compare-backends",
+            "displayName": "VS2022 comparison: 5-way SPH (Grid, RTNN, DXR, GRANIT OptiX & LBVH)",
+            "inherits": "vs2022-headless",
+            "cacheVariables": {
+                "GSPH_BUILD_RTNN": "ON",
+                "GSPH_BUILD_GRANIT": "ON",
+                "GSPH_BUILD_DXR": "ON",
+                "GSPH_KERNEL_TIMING": "ON"
+            }
+        },
+        {
+            "name": "vs2022-compare-backends-1m",
+            "displayName": "VS2022 comparison: 1M single-pass GRANIT + RTNN + DXR",
+            "inherits": "vs2022-compare-backends",
+            "cacheVariables": {
+                "GSPH_GRANIT_SINGLE_PASS": "ON"
+            }
+        },
+        {
+            "name": "vs2022-compare-cunsearch",
+            "displayName": "VS2022 comparison: cuNSearch, CUDA octree & Grid CSR",
+            "inherits": "vs2022-headless",
+            "cacheVariables": {
+                "GSPH_ADAPTIVE_GRID": "OFF",
+                "GSPH_BUILD_CUNSEARCH": "ON",
+                "GSPH_BUILD_TREENS_CUDA": "ON",
+                "GSPH_BUILD_GRID_CSR": "ON",
+                "GSPH_KERNEL_TIMING": "ON"
+            }
+        },
+        {
+            "name": "vs2022-compare-peridyno",
+            "displayName": "VS2022 comparison: PeriDyno uniform grid & list-free controls",
+            "inherits": "vs2022-headless",
+            "cacheVariables": {
+                "GSPH_ADAPTIVE_GRID": "OFF",
+                "GSPH_BUILD_PERIDYNO": "ON",
+                "GSPH_BUILD_GRID_CSR": "ON",
+                "GSPH_KERNEL_TIMING": "ON"
+            }
+        },
+        {
+            "name": "vs2022-compare-hiprt",
+            "displayName": "VS2022 comparison: GPUOpen HIPRT SPH ported to OptiX 8",
+            "inherits": "vs2022-headless",
+            "cacheVariables": {
+                "GSPH_BUILD_RTNN": "ON",
+                "GSPH_BUILD_HIPRT_OPTIX": "ON",
+                "GSPH_KERNEL_TIMING": "ON"
+            }
         }
     ],
     "buildPresets": [
@@ -66,6 +126,42 @@
         {
             "name": "vs2022-shared",
             "configurePreset": "vs2022-shared",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "vs2022-compare-rtnn",
+            "configurePreset": "vs2022-compare-rtnn",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "vs2022-compare-backends",
+            "configurePreset": "vs2022-compare-backends",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "vs2022-compare-backends-1m",
+            "configurePreset": "vs2022-compare-backends-1m",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "vs2022-compare-cunsearch",
+            "configurePreset": "vs2022-compare-cunsearch",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "vs2022-compare-peridyno",
+            "configurePreset": "vs2022-compare-peridyno",
+            "configuration": "Release",
+            "jobs": 8
+        },
+        {
+            "name": "vs2022-compare-hiprt",
+            "configurePreset": "vs2022-compare-hiprt",
             "configuration": "Release",
             "jobs": 8
         }

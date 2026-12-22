@@ -1,5 +1,5 @@
 # cuNSearch 9575b429e4f51ff2b706f09ef062681247799089. Keep the checkout intact.
-set(CUNSEARCH_ROOT "${PROJECT_SOURCE_DIR}/build/references/cuNSearch" CACHE PATH
+set(CUNSEARCH_ROOT "${PROJECT_SOURCE_DIR}/reference/cuNSearch" CACHE PATH
     "Path to the cuNSearch source checkout (9575b42)")
 if(NOT EXISTS "${CUNSEARCH_ROOT}/include/DeviceNeighborList.h")
     message(FATAL_ERROR "Set CUNSEARCH_ROOT to the cuNSearch 9575b42 source checkout")

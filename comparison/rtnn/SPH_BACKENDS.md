@@ -93,11 +93,10 @@
 
 硬件为 RTX 5090，驱动 610.88，Windows、MSVC 19.44、CUDA 13.2.51、`sm_120`、Release、IPO / CUDA 设备 LTO 开启。主项目基于 `f81c4a15`。DXR 需要安装带 `dxc.exe` 的 Windows SDK。本项目的主程序不默认编译这些后端。
 
-确保 `reference/rtnn` 已是 `5532e7031d0c8268ffa555972f074f8882b379b5`。GRANIT 在构建时读取外部仓库，默认位置是 `build/references/GRANIT`，可改用 `-DGRANIT_ROOT=...`。若该位置尚无仓库，可在项目根目录执行以下命令。
+确保仓库根目录下的 [`reference/rtnn`](../../reference/README.md)（`5532e7031d0c8268ffa555972f074f8882b379b5`）与 [`reference/GRANIT`](../../reference/README.md)（`fd6fb20cd39200c71e2021adb7253ade654bafaa`）完整无误（两者现已随仓库直接整理归档在 `reference/` 下，默认 `RTNN_ROOT` 与 `GRANIT_ROOT` 自动指向该目录；运行 `python -B reference/setup_references.py --verify` 即可校验）：
 
 ```powershell
-git clone --no-checkout https://github.com/thutang23/GRANIT.git build/references/GRANIT
-git -C build/references/GRANIT switch --detach fd6fb20cd39200c71e2021adb7253ade654bafaa
+python -B reference/setup_references.py --verify
 ```
 
 DXR 的移植版位于 [dxr](dxr/)，不依赖原作的 GUI 或 XUSG。参考代码来自 `StarsX/RayTracedSPH` 的 `11b663a4624189f33dbdabe42ad05f56df95cf57`。两份上游授权分别保留于 [GRANIT LICENSE](granit/LICENSE) 与 [DXR LICENSE](dxr/LICENSE)。

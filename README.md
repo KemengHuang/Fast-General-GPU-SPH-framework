@@ -56,9 +56,11 @@ cmake --preset vs2022-headless -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build --preset vs2022-headless
 ```
 
-Machine-specific paths and architecture overrides can be stored in `CMakeUserPresets.json`,
-which is ignored by Git. The local workstation presets are `local-release`, `local-headless`,
-and `local-shared`; configure and build them with the matching `--preset` name.
+Machine-specific paths and architecture overrides can be stored in `CMakeUserPresets.json`
+(copy from [`CMakeUserPresets.example.json`](CMakeUserPresets.example.json)), which is ignored by
+Git. The local workstation presets are `local-release`, `local-headless`, and `local-shared`;
+configure and build them with the matching `--preset` name. For onboarding an agent or developer on
+a new workstation, see [`agent_docs/HANDOFF.md`](agent_docs/HANDOFF.md).
 
 Executable paths are `build/<preset-name>/Release/gsph.exe`. For example:
 
@@ -179,9 +181,15 @@ reproduction commands, timings and limits.
 
 ### Headless benchmark
 
+See the [comparison suite overview](comparison/README.md) and [pinned reference sources](reference/README.md)
+for all external baselines and ready-to-use `vs2022-compare-*` CMake presets. All eight pinned
+reference trees (`rtnn`, `GRANIT`, `cuNSearch`, `TreeNSearch`, `peridyno`, `optix-dev`, `HIPRTSDK`,
+and `RayTracedSPH`) are included directly under [`reference/`](reference/) (`python -B reference/setup_references.py --verify`),
+so no separate external checkouts into temporary `build/` folders are needed.
+
 The optional [RTNN comparison](comparison/rtnn/README.md) uses the same default scene
 for full SPH runs, single-step replay and fixed-input radius searches. It requires an
-OptiX-capable GPU and a separate RTNN checkout. The default build skips this comparison.
+OptiX-capable GPU and uses [`reference/rtnn`](reference/rtnn). The default build skips this comparison.
 For [GPU computation times across all five SPH backends](comparison/rtnn/SPH_BACKENDS.md),
 use the separate kernel timing build and the matched snapshot runner. The standard
 headless benchmark reports elapsed wall time, which includes waits and data movement.
@@ -314,10 +322,14 @@ yellow, and TRA particles remain magenta.
 │   ├── simulation/      high-level simulation, marching cubes, PCISPH helpers
 │   └── solver/          CUDA SPH kernels split by physics, plus dispatch
 ├── third_party/     GUI-only third-party code (lodepng)
-├── agent_docs/      code analysis, optimization reports, known issues (dev notes)
+├── reference/       pinned upstream reference sources & SHA-256 verifier for all comparison targets
+├── comparison/      GPU/RT/octree SPH & neighbor-search comparison suite and CSV results
+├── tests/           CUDA & CPU all-pairs regression suites (hybrid_regression.py, adaptive_grid.py)
+├── agent_docs/      handoff guide, code analysis, optimization reports, known issues
 ├── data/            placeholder for runtime output
 ├── CMakeLists.txt
 ├── CMakePresets.json
+├── CMakeUserPresets.example.json
 └── README.md
 ```
 

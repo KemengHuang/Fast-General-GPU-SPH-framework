@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(TreeNSearchOracle LANGUAGES CXX)
 
-set(TREENSEARCH_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../build/references/TreeNSearch"
+set(TREENSEARCH_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../reference/TreeNSearch"
     CACHE PATH "Upstream InteractiveComputerGraphics/TreeNSearch checkout")
 if(NOT EXISTS "${TREENSEARCH_ROOT}/TreeNSearch/source/TreeNSearch.cpp")
     message(FATAL_ERROR "Set TREENSEARCH_ROOT to an upstream TreeNSearch checkout.")

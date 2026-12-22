@@ -1,6 +1,6 @@
-# Standalone extraction of the UNIFORM, SizeLimit=0 path. The upstream source
-# stays outside this repository. Check the inputs after line-ending conversion.
-set(PERIDYNO_ROOT "${PROJECT_SOURCE_DIR}/build/references/peridyno" CACHE PATH
+# Standalone extraction of the UNIFORM, SizeLimit=0 path from reference/peridyno.
+# Adaptations are generated into the build tree only; check inputs after LF normalization.
+set(PERIDYNO_ROOT "${PROJECT_SOURCE_DIR}/reference/peridyno" CACHE PATH
     "PeriDyno source checkout at 6bb01b4af32566d0f2a15e930e511481ade8c31f")
 function(peri_read out relative expected)
     set(path "${PERIDYNO_ROOT}/src/Topology/Cuda/${relative}")

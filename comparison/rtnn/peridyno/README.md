@@ -81,10 +81,8 @@ Windows，RTX 5090，驱动 610.88，CUDA 13.2.51，sm_120，VS2022 Release，�
 在项目根目录使用本机 VS2022 / CUDA 13.2 预设和 Python + NumPy。需要 CUDA、CUPTI 和 jsoncpp，无需完整图形框架。默认场景仅邻居编号就需要约 18.9 GB，运行中邻居数和容量还会增长，测试显卡为 32 GB。
 
 ```powershell
-# One-time checkout, without models and rendering assets.
-git clone --filter=blob:none --sparse https://github.com/peridyno/peridyno.git build/references/peridyno
-git -C build/references/peridyno sparse-checkout set src
-git -C build/references/peridyno checkout 6bb01b4af32566d0f2a15e930e511481ade8c31f
+# Verify pinned reference/peridyno (6bb01b4af32566d0f2a15e930e511481ade8c31f), vendored under reference/.
+python -B reference/setup_references.py --verify
 
 cmake --preset local-headless -DGSPH_ADAPTIVE_GRID=OFF -B build/local-peri -DGSPH_BUILD_PERIDYNO=ON -DGSPH_BUILD_GRID_CSR=ON -DGSPH_KERNEL_TIMING=ON
 cmake --build build/local-peri --config Release -j 6

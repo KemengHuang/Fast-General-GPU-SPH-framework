@@ -2,15 +2,14 @@
 
 This standalone executable calls upstream TreeNSearch for correctness checks only.
 The GPU benchmarks do not link or time it. Run from the project root on an
-AVX2 machine with CMake and OpenMP. The default checkout is
-`build/references/TreeNSearch`. Use `-DTREENSEARCH_ROOT=...` to override it.
+AVX2 machine with CMake and OpenMP. The default checkout is pinned under
+`reference/TreeNSearch` (`61cf111f65c01f1d71fb5023ac72ce6bb0e8d6f9`). Use
+`-DTREENSEARCH_ROOT=...` to override it.
 
 ```powershell
-# If the upstream checkout is missing:
-git clone https://github.com/InteractiveComputerGraphics/TreeNSearch.git build/references/TreeNSearch
-git -C build/references/TreeNSearch checkout 61cf111f65c01f1d71fb5023ac72ce6bb0e8d6f9
+python -B reference/setup_references.py --verify
 
-cmake -S comparison/rtnn/cunsearch/cpu_oracle -B build/tree-oracle -G "Visual Studio 17 2022" -A x64
+cmake -S comparison/rtnn/cunsearch/cpu_oracle -B build/tree-oracle -G "Visual Studio 17 2022" -A x64 -T "v143,host=x64"
 cmake --build build/tree-oracle --config Release
 foreach ($frame in 6,49,199) {
     $inputFile = Get-Item "build/local-small/snapshots/*after$frame.bin"

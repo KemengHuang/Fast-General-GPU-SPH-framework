@@ -67,9 +67,8 @@ CSR 是按粒子紧密排列的邻居编号数组，另有一张行偏移表定�
 在项目根目录运行。需要原有 CUDA、CMake、jsoncpp 和本地预设，计时还需 CUPTI，校验脚本需要 NumPy。CUDA 对照不需要 OptiX、RTNN 或 SPlisHSPlasH。默认场景的显式邻居表需要大显存，本机使用 32 GB 显卡。
 
 ```powershell
-# Clone once. Keep the original checkout unmodified.
-git clone https://github.com/InteractiveComputerGraphics/cuNSearch.git build/references/cuNSearch
-git -C build/references/cuNSearch checkout 9575b429e4f51ff2b706f09ef062681247799089
+# Verify pinned reference/cuNSearch (9575b429e4f51ff2b706f09ef062681247799089), vendored under reference/.
+python -B reference/setup_references.py --verify
 
 cmake --preset local-headless -DGSPH_ADAPTIVE_GRID=OFF -B build/local-cun -DGSPH_BUILD_CUNSEARCH=ON -DGSPH_BUILD_TREENS_CUDA=ON -DGSPH_BUILD_GRID_CSR=ON -DGSPH_KERNEL_TIMING=ON
 cmake --build build/local-cun --config Release -j 6

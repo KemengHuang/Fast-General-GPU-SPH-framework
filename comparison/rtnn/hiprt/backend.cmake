@@ -1,5 +1,5 @@
 # The other OptiX targets still use the supplied RTNN 7.1 headers.
-set(GSPH_OPTIX8_ROOT "${PROJECT_SOURCE_DIR}/build/references/optix-dev" CACHE PATH "NVIDIA optix-dev v8.0.0")
+set(GSPH_OPTIX8_ROOT "${PROJECT_SOURCE_DIR}/reference/optix-dev" CACHE PATH "NVIDIA optix-dev v8.0.0")
 set(hiprt_dir "${CMAKE_CURRENT_LIST_DIR}")
 set(optix8 "${GSPH_OPTIX8_ROOT}/include")
 if(NOT EXISTS "${optix8}/optix.h")

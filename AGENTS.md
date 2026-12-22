@@ -6,7 +6,13 @@ This document contains agent-focused context for working on the project.
 
 A GPU SPH (Smoothed Particle Hydrodynamics) framework that uses a uniform-grid neighbor search
 with a hybrid SMS/TRA scheduling strategy. The codebase mixes C++ host code, CUDA device code,
-GLUT/GLEW rendering, and JSON-based scene configuration.
+GLUT/GLEW rendering, JSON-based scene configuration, and an opt-in multi-backend GPU neighbor-search
+comparison suite (`comparison/` + pinned upstream sources in `reference/`).
+
+> **Cross-Machine Agent Handoff:** When onboarding on a new machine, read
+> [`agent_docs/HANDOFF.md`](agent_docs/HANDOFF.md) first for the 5-minute bootstrap, `CMakeUserPresets.json`
+> setup, `python -B reference/setup_references.py --verify` check, VRAM guidance, and comparison
+> suite presets (`vs2022-compare-*`).
 
 ## Repository Layout
 
@@ -14,7 +20,7 @@ GLUT/GLEW rendering, and JSON-based scene configuration.
 |------|---------|
 | `src/main.cpp` | Common CLI entry point (`--benchmark N` / `--headless N`, `--scene <path>` / `-s <path>`); dispatches headless or optional GUI mode |
 | `src/` | All project source and headers |
-| `src/core/` | Shared utilities: CUDA helpers, math, parameters, runtime asset path resolver (`runtime_path.h`), timers |
+| `src/core/` | Shared utilities: CUDA helpers, math, parameters, `SearchGrid` adaptive window (`search_grid.h`), runtime asset path resolver (`runtime_path.h`), timers |
 | `src/cuda_prescan/` | Prefix-sum helpers used by `grid/sph_arrangement.cu` (`scan.cu` is compiled; `prefix_sum.cu` is header-guarded and included by `scan.cu`) |
 | `src/grid/` | Uniform-grid construction and particle sorting (`sph_arrangement`) |
 | `src/io/` | GPU model loader/reader and statistics I/O |
@@ -22,11 +28,15 @@ GLUT/GLEW rendering, and JSON-based scene configuration.
 | `src/render/` | Optional GLUT/GLEW GUI, camera state, screenshot, textures, CUDA-GL bridge |
 | `src/simulation/` | High-level simulation class, marching cubes, PCISPH factor helpers |
 | `src/solver/` | CUDA SPH kernels split by physics: density, force, integration, PCI-SPH, plus device context and host dispatch |
-| `assets/` | Runtime JSON scenes and statistics files (`scene_default.json`, `*_statistics.json`, `insts_latency.json`, `ball32.png`) |
+| `assets/` | Runtime JSON scenes (`scene_default.json` 3.94M, `scene_1m.json` 1.00M, `scene_default1.json` 5.36M), statistics files, `ball32.png` |
+| `reference/` | Pinned, unmodified upstream reference sources (`rtnn`, `GRANIT`, `cuNSearch`, `TreeNSearch`, `peridyno`, `optix-dev`, `HIPRTSDK`, `RayTracedSPH`) + `manifest.json` and `setup_references.py` |
+| `comparison/` | Reproducible GPU/RT/octree SPH & neighbor-search benchmark suite (`comparison/README.md`, `comparison/rtnn/*`) and archived CSV results |
+| `tests/` | CUDA & CPU all-pairs regression suites (`hybrid_regression.py`, `adaptive_grid.py`) |
+| `agent_docs/` | Architecture walkthrough, chronological optimization report, known issues, and cross-machine `HANDOFF.md` |
 | `shaders/` | GL vertex/fragment shaders (currently `particle.vs` / `particle.fs`) |
 | `third_party/lodepng/` | Third-party PNG loader |
 | `data/` | Empty placeholder for runtime output |
-| `build/` | CMake/Visual Studio build tree (ignored by git) |
+| `build/` | CMake/Visual Studio build tree (ignored by git; never store permanent reference checkouts here) |
 
 ## Build Environment
 

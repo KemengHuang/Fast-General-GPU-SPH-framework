@@ -23,4 +23,4 @@ compile_commands.json
 # Editor / OS
 .DS_Store
 Thumbs.db
-*build*
+/build*/
